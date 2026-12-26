@@ -8,6 +8,8 @@ pub const IDM_FILE_EXIT: UINT = 1004;
 pub const IDM_TOOL_RESTART_ADMIN: UINT = 1010;
 pub const IDM_HELP_EXIT_CODES: UINT = 1020;
 pub const IDM_HELP_ABOUT: UINT = 1021;
+pub const IDM_HELP_PORTAL: UINT = 1022;
+pub const IDM_HELP_RELEASES: UINT = 1023;
 
 pub const IDM_PRESET_RUN_BASE: UINT = 1100;
 pub const MAX_PRESET_MENU_ITEMS: UINT = 100;
@@ -78,6 +80,24 @@ pub fn build_main_menu(hwnd: HWND, is_elevated: bool) -> MenuHandles {
         IDM_HELP_EXIT_CODES,
         "終了コードの解説(&C)",
     );
+    unsafe {
+        AppendMenuW(help_menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
+    append(
+        help_menu,
+        MF_STRING,
+        IDM_HELP_PORTAL,
+        "公開ポータルサイトを開く(&P)",
+    );
+    append(
+        help_menu,
+        MF_STRING,
+        IDM_HELP_RELEASES,
+        "ダウンロード・リリースページを開く(&D)",
+    );
+    unsafe {
+        AppendMenuW(help_menu, MF_SEPARATOR, 0, std::ptr::null());
+    }
     append(help_menu, MF_STRING, IDM_HELP_ABOUT, "バージョン情報(&V)");
 
     let f_w = to_wide("ファイル(&F)");

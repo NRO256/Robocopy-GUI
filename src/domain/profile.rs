@@ -166,6 +166,17 @@ fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION
 }
 
+/// ウィンドウの位置・サイズ・最大化状態（設定ファイル永続化用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WindowGeometry {
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub maximized: bool,
+}
+
 /// ポータブル設定ファイル（`Robocopy-GUI_config.json`）全体モデル。
 /// 完了後シャットダウン設定は安全のため永続化対象から構造的に除外している。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +188,7 @@ pub struct AppConfig {
     pub queue: Vec<QueueItem>,
     pub continue_queue_on_error: bool,
     pub last_form: BackupProfile,
+    pub window: WindowGeometry,
 }
 
 impl Default for AppConfig {
@@ -206,6 +218,7 @@ impl Default for AppConfig {
             queue: Vec::new(),
             continue_queue_on_error: true,
             last_form: default_profile,
+            window: WindowGeometry::default(),
         }
     }
 }

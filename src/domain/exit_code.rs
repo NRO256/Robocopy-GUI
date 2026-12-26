@@ -156,6 +156,99 @@ pub fn summarize_plan(
     }
 }
 
+/// robocopy 出力ログ末尾の統計行（ディレクトリ / ファイル件数）の集計結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RobocopyStats {
+    pub dirs_total: u64,
+    pub dirs_copied: u64,
+    pub dirs_skipped: u64,
+    pub dirs_failed: u64,
+    pub dirs_extras: u64,
+    pub files_total: u64,
+    pub files_copied: u64,
+    pub files_skipped: u64,
+    pub files_failed: u64,
+    pub files_extras: u64,
+    pub jobs_parsed: usize,
+}
+
+impl RobocopyStats {
+    /// ステータスバー・読み上げ通知向けの簡潔な件数サマリー文字列を生成する。
+    pub fn format_summary_brief(&self, is_dry_run: bool) -> String {
+        let copy_label = if is_dry_run {
+            "コピー予定"
+        } else {
+            "コピー"
+        };
+        let extra_label = if is_dry_run {
+            "余分/削除候補"
+        } else {
+            "余分"
+        };
+        format!(
+            "ファイル: 合計{} / {}{} / スキップ{} / {}{} / 失敗{}",
+            self.files_total,
+            copy_label,
+            self.files_copied,
+            self.files_skipped,
+            extra_label,
+            self.files_extras,
+            self.files_failed
+        )
+    }
+}
+
+fn parse_six_u64_columns(after_colon: &str) -> Option<[u64; 6]> {
+    let mut nums = [0u64; 6];
+    let mut count = 0usize;
+    for tok in after_colon.split_whitespace() {
+        let cleaned = tok.replace(',', "");
+        if let Ok(v) = cleaned.parse::<u64>() {
+            if count < 6 {
+                nums[count] = v;
+                count += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if count == 6 { Some(nums) } else { None }
+}
+
+/// 実行ログ全文から robocopy の統計行（日本語・英語双方対応）を抽出し合算する。
+pub fn parse_robocopy_stats(log_lines: &[String]) -> Option<RobocopyStats> {
+    let mut stats = RobocopyStats::default();
+    let mut parsed_any = false;
+    for line in log_lines {
+        let trimmed = line.trim();
+        let Some((head, tail)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let label = head.trim();
+        if (label == "ディレクトリ" || label.eq_ignore_ascii_case("Dirs"))
+            && let Some(cols) = parse_six_u64_columns(tail)
+        {
+            stats.dirs_total = stats.dirs_total.saturating_add(cols[0]);
+            stats.dirs_copied = stats.dirs_copied.saturating_add(cols[1]);
+            stats.dirs_skipped = stats.dirs_skipped.saturating_add(cols[2]);
+            stats.dirs_failed = stats.dirs_failed.saturating_add(cols[4]);
+            stats.dirs_extras = stats.dirs_extras.saturating_add(cols[5]);
+            parsed_any = true;
+        } else if (label == "ファイル" || label.eq_ignore_ascii_case("Files"))
+            && let Some(cols) = parse_six_u64_columns(tail)
+        {
+            stats.files_total = stats.files_total.saturating_add(cols[0]);
+            stats.files_copied = stats.files_copied.saturating_add(cols[1]);
+            stats.files_skipped = stats.files_skipped.saturating_add(cols[2]);
+            stats.files_failed = stats.files_failed.saturating_add(cols[4]);
+            stats.files_extras = stats.files_extras.saturating_add(cols[5]);
+            stats.jobs_parsed = stats.jobs_parsed.saturating_add(1);
+            parsed_any = true;
+        }
+    }
+    if parsed_any { Some(stats) } else { None }
+}
+
 /// ヘルプダイアログ用の robocopy 終了コード解説本文。
 pub fn exit_code_reference_text() -> &'static str {
     "robocopy.exe の終了コードはビットフラグの組み合わせです。\r\n\r\n\
@@ -205,5 +298,29 @@ mod tests {
         let cancelled = vec![JobOutcome::CancelledByUser];
         assert!(!summarize_plan(1, &cancelled, false, true).allow_shutdown);
         assert!(summarize_plan(1, &ok, false, true).allow_shutdown);
+    }
+
+    #[test]
+    fn parse_robocopy_stats_handles_japanese_english_and_multiple_jobs() {
+        let lines = vec![
+            "             合計    コピー済み    スキップ       不一致        失敗    Extras"
+                .to_string(),
+            "ディレクトリ :         5         1         4         0         0         1"
+                .to_string(),
+            "   ファイル :        12         3         9         0         0         2".to_string(),
+            "       Dirs :         2         1         1         0         0         0".to_string(),
+            "      Files :         8         4         3         0         1         0".to_string(),
+        ];
+        let stats = parse_robocopy_stats(&lines).expect("stats parsed");
+        assert_eq!(stats.jobs_parsed, 2);
+        assert_eq!(stats.dirs_total, 7);
+        assert_eq!(stats.dirs_copied, 2);
+        assert_eq!(stats.files_total, 20);
+        assert_eq!(stats.files_copied, 7);
+        assert_eq!(stats.files_skipped, 12);
+        assert_eq!(stats.files_failed, 1);
+        assert_eq!(stats.files_extras, 2);
+        assert!(stats.format_summary_brief(true).contains("コピー予定7"));
+        assert!(stats.format_summary_brief(false).contains("コピー7"));
     }
 }

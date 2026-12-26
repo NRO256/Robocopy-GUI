@@ -893,7 +893,34 @@ unsafe extern "system" {
     pub fn UpdateWindow(hWnd: HWND) -> BOOL;
     pub fn IsIconic(hWnd: HWND) -> BOOL;
     pub fn SetForegroundWindow(hWnd: HWND) -> BOOL;
+    pub fn GetLastActivePopup(hWnd: HWND) -> HWND;
     pub fn FindWindowW(lpClassName: *const u16, lpWindowName: *const u16) -> HWND;
+    pub fn LoadImageW(
+        hInst: HINSTANCE,
+        name: *const u16,
+        r#type: UINT,
+        cx: INT,
+        cy: INT,
+        fuLoad: UINT,
+    ) -> HANDLE;
+    pub fn GetWindowPlacement(hWnd: HWND, lpwndpl: *mut WINDOWPLACEMENT) -> BOOL;
+    pub fn MonitorFromRect(lprc: *const RECT, dwFlags: DWORD) -> HMONITOR;
+    pub fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> INT;
+    pub fn DrawTextW(
+        hdc: HDC,
+        lpchText: *const u16,
+        cchText: INT,
+        lprc: *mut RECT,
+        format: UINT,
+    ) -> INT;
+    pub fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
+    pub fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
+    pub fn RedrawWindow(
+        hWnd: HWND,
+        lprcUpdate: *const RECT,
+        hrgnUpdate: HANDLE,
+        flags: UINT,
+    ) -> BOOL;
     pub fn GetMessageW(
         lpMsg: *mut MSG,
         hWnd: HWND,
@@ -1039,6 +1066,10 @@ unsafe extern "system" {
         pszFaceName: *const u16,
     ) -> HFONT;
     pub fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
+    pub fn CreatePen(iStyle: INT, cWidth: INT, color: COLORREF) -> HANDLE;
+    pub fn SelectObject(hdc: HDC, h: HANDLE) -> HANDLE;
+    pub fn MoveToEx(hdc: HDC, x: INT, y: INT, lppt: *mut POINT) -> BOOL;
+    pub fn LineTo(hdc: HDC, x: INT, y: INT) -> BOOL;
     pub fn DeleteObject(ho: HFONT) -> BOOL;
     pub fn SetBkMode(hdc: HDC, mode: INT) -> INT;
     pub fn SetBkColor(hdc: HDC, color: COLORREF) -> COLORREF;
@@ -1054,6 +1085,14 @@ unsafe extern "system" {
         pnRadioButton: *mut INT,
         pfVerificationFlagChecked: *mut BOOL,
     ) -> HRESULT;
+    pub fn SetWindowSubclass(
+        hWnd: HWND,
+        pfnSubclass: SUBCLASSPROC,
+        uIdSubclass: usize,
+        dwRefData: usize,
+    ) -> BOOL;
+    pub fn RemoveWindowSubclass(hWnd: HWND, pfnSubclass: SUBCLASSPROC, uIdSubclass: usize) -> BOOL;
+    pub fn DefSubclassProc(hWnd: HWND, uMsg: UINT, wParam: WPARAM, lParam: LPARAM) -> LRESULT;
 }
 
 #[link(name = "comdlg32")]
@@ -1073,6 +1112,12 @@ unsafe extern "system" {
     ) -> HINSTANCE;
     pub fn SHBrowseForFolderW(lpbi: *mut BROWSEINFOW) -> *mut c_void;
     pub fn SHGetPathFromIDListW(pidl: *const c_void, pszPath: *mut u16) -> BOOL;
+    pub fn SHCreateItemFromParsingName(
+        pszPath: *const u16,
+        pbc: *mut c_void,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT;
     pub fn DragAcceptFiles(hWnd: HWND, fAccept: BOOL);
     pub fn DragQueryFileW(hDrop: HDROP, iFile: UINT, lpszFile: *mut u16, cch: UINT) -> UINT;
     pub fn DragQueryPoint(hDrop: HDROP, lppt: *mut POINT) -> BOOL;
@@ -1110,10 +1155,32 @@ unsafe extern "system" {
     pub fn CoTaskMemFree(pv: *mut c_void);
     pub fn CoInitializeEx(pvReserved: *mut c_void, dwCoInit: DWORD) -> HRESULT;
     pub fn CoUninitialize();
+    pub fn CoCreateInstance(
+        rclsid: *const GUID,
+        pUnkOuter: *mut c_void,
+        dwClsContext: DWORD,
+        riid: *const GUID,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT;
+}
+
+#[link(name = "oleaut32")]
+unsafe extern "system" {
+    pub fn SysAllocString(psz: *const u16) -> *mut u16;
+    pub fn SysFreeString(bstrString: *mut u16);
 }
 
 #[link(name = "advapi32")]
 unsafe extern "system" {
+    pub fn RegGetValueW(
+        hkey: isize,
+        lpSubKey: *const u16,
+        lpValue: *const u16,
+        dwFlags: DWORD,
+        pdwType: *mut DWORD,
+        pvData: *mut c_void,
+        pcbData: *mut DWORD,
+    ) -> LONG;
     pub fn OpenProcessToken(
         ProcessHandle: HANDLE,
         DesiredAccess: DWORD,
@@ -1157,6 +1224,8 @@ unsafe extern "system" {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
+    pub fn LoadLibraryExW(lpLibFileName: *const u16, hFile: HANDLE, dwFlags: DWORD) -> HINSTANCE;
+    pub fn GetProcAddress(hModule: HINSTANCE, lpProcName: *const u8) -> *const c_void;
     pub fn GetModuleFileNameW(hModule: HINSTANCE, lpFilename: *mut u16, nSize: DWORD) -> DWORD;
     pub fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub fn GetWindowsDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
@@ -1360,15 +1429,33 @@ impl Drop for BrushGuard {
     }
 }
 
-/// `ExtractIconExW` で取得した大小アイコン用 RAII ガード。
+/// アプリケーションの大小アイコン用 RAII ガード。
 pub struct IconPairGuard {
     pub large: HICON,
     pub small: HICON,
 }
 
 impl IconPairGuard {
-    /// System32 の `shell32.dll` から標準フォルダ/同期系アイコンを取得する。
-    pub fn load_app_icons() -> Self {
+    /// 埋め込みリソース ID 1 の独自マルチサイズアイコンを DPI に応じて読み込む（不在時は `shell32.dll` フォールバック）。
+    pub fn load_app_icons_for_dpi(dpi: u32) -> Self {
+        let safe_dpi = dpi.max(96);
+        let large_px = scale_dpi(32, safe_dpi);
+        let small_px = scale_dpi(16, safe_dpi);
+        let h_inst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        if h_inst != 0 {
+            let res_id = std::ptr::without_provenance::<u16>(1);
+            let h_large =
+                unsafe { LoadImageW(h_inst, res_id, IMAGE_ICON, large_px, large_px, 0) } as HICON;
+            let h_small =
+                unsafe { LoadImageW(h_inst, res_id, IMAGE_ICON, small_px, small_px, 0) } as HICON;
+            if h_large != 0 || h_small != 0 {
+                return Self {
+                    large: h_large,
+                    small: h_small,
+                };
+            }
+        }
+
         let mut large: HICON = 0;
         let mut small: HICON = 0;
         let dll_path = get_system32_dir()
@@ -1380,6 +1467,98 @@ impl IconPairGuard {
         }
         Self { large, small }
     }
+
+    /// システム既定 DPI でアプリアイコンを読み込む。
+    pub fn load_app_icons() -> Self {
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
+        Self::load_app_icons_for_dpi(dpi)
+    }
+}
+
+pub type SUBCLASSPROC = unsafe extern "system" fn(
+    hWnd: HWND,
+    uMsg: UINT,
+    wParam: WPARAM,
+    lParam: LPARAM,
+    uIdSubclass: usize,
+    dwRefData: usize,
+) -> LRESULT;
+
+pub const IMAGE_ICON: UINT = 1;
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: DWORD = 20;
+pub const HKEY_CURRENT_USER: isize = 0x8000_0001usize as isize;
+pub const RRF_RT_REG_DWORD: DWORD = 0x0000_0010;
+pub const LOAD_LIBRARY_SEARCH_SYSTEM32: DWORD = 0x0000_0800;
+pub const SW_SHOWMAXIMIZED: INT = 3;
+pub const WPF_RESTORETOMAXIMIZED: UINT = 0x0002;
+pub const PS_SOLID: INT = 0;
+pub const DT_CENTER: UINT = 0x0000_0001;
+pub const DT_VCENTER: UINT = 0x0000_0004;
+pub const DT_SINGLELINE: UINT = 0x0000_0020;
+pub const DT_END_ELLIPSIS: UINT = 0x0000_8000;
+pub const DT_NOPREFIX: UINT = 0x0000_0800;
+pub const RDW_INVALIDATE: UINT = 0x0001;
+pub const RDW_ERASE: UINT = 0x0004;
+pub const RDW_ALLCHILDREN: UINT = 0x0080;
+pub const RDW_FRAME: UINT = 0x0400;
+pub const LVM_SETBKCOLOR: UINT = 0x1001;
+pub const LVM_GETHEADER: UINT = 0x101F;
+pub const LVM_SETTEXTCOLOR: UINT = 0x1024;
+pub const LVM_SETTEXTBKCOLOR: UINT = 0x1026;
+pub const TCM_GETITEMCOUNT: UINT = 0x1304;
+pub const TCM_GETITEMRECT: UINT = 0x130A;
+pub const TCM_GETITEMW: UINT = 0x133C;
+pub const WM_ERASEBKGND: UINT = 0x0014;
+pub const WM_NCDESTROY: UINT = 0x0082;
+pub const WM_CTLCOLORLISTBOX: UINT = 0x0134;
+pub const CLSCTX_INPROC_SERVER: DWORD = 0x1;
+pub const FOS_PICKFOLDERS: DWORD = 0x0000_0020;
+pub const FOS_FORCEFILESYSTEM: DWORD = 0x0000_0040;
+pub const FOS_PATHMUSTEXIST: DWORD = 0x0000_0800;
+pub const SIGDN_FILESYSPATH: i32 = 0x8005_8000u32 as i32;
+pub const HRESULT_ERROR_CANCELLED: HRESULT = 0x8007_04C7u32 as HRESULT;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GUID {
+    pub data1: u32,
+    pub data2: u16,
+    pub data3: u16,
+    pub data4: [u8; 8],
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct WINDOWPLACEMENT {
+    pub length: UINT,
+    pub flags: UINT,
+    pub showCmd: UINT,
+    pub ptMinPosition: POINT,
+    pub ptMaxPosition: POINT,
+    pub rcNormalPosition: RECT,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct PAINTSTRUCT {
+    pub hdc: HDC,
+    pub fErase: BOOL,
+    pub rcPaint: RECT,
+    pub fRestore: BOOL,
+    pub fIncUpdate: BOOL,
+    pub rgbReserved: [BYTE; 32],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct TCITEMW_GET {
+    pub mask: UINT,
+    pub dwState: DWORD,
+    pub dwStateMask: DWORD,
+    pub pszText: *mut u16,
+    pub cchTextMax: INT,
+    pub iImage: INT,
+    pub lParam: LPARAM,
 }
 
 impl Drop for IconPairGuard {

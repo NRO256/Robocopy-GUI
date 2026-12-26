@@ -46,12 +46,185 @@ unsafe extern "system" fn browse_callback_proc(
     0
 }
 
-/// フォルダ選択ダイアログを表示する（`initial_path` 指定時は該当または最深親フォルダを初期選択）。
+static CLSID_FILE_OPEN_DIALOG: GUID = GUID {
+    data1: 0xDC1C_5A9C,
+    data2: 0xE88A,
+    data3: 0x4DDE,
+    data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+};
+static IID_IFILE_OPEN_DIALOG: GUID = GUID {
+    data1: 0xD57C_7288,
+    data2: 0xD4AD,
+    data3: 0x4768,
+    data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+};
+static IID_ISHELL_ITEM: GUID = GUID {
+    data1: 0x4382_6D1E,
+    data2: 0xE718,
+    data3: 0x42EE,
+    data4: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE],
+};
+
+#[repr(C)]
+struct ComObject {
+    vtbl: *const *const std::ffi::c_void,
+}
+
+struct ComPtr(*mut std::ffi::c_void);
+
+impl Drop for ComPtr {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let obj = self.0.cast::<ComObject>();
+                let release: unsafe extern "system" fn(*mut std::ffi::c_void) -> u32 =
+                    std::mem::transmute(*(*obj).vtbl.add(2));
+                release(self.0);
+            }
+        }
+    }
+}
+
+/// モダンな `IFileOpenDialog`（`FOS_PICKFOLDERS`）によるフォルダ選択を試行する。
+/// 戻り値: `Some(Some(path))` = 選択成功、`Some(None)` = ユーザーキャンセル、`None` = COM 生成失敗（旧式フォールバック対象）。
+fn pick_folder_modern(
+    hwnd: HWND,
+    title: &str,
+    initial_dir: Option<&str>,
+) -> Option<Option<String>> {
+    unsafe {
+        let co_hr = CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+        let need_uninit = co_hr >= 0;
+        let _uninit = ComUninitGuard(need_uninit);
+
+        let mut raw_dlg: *mut std::ffi::c_void = null_mut();
+        let hr = CoCreateInstance(
+            &raw const CLSID_FILE_OPEN_DIALOG,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &raw const IID_IFILE_OPEN_DIALOG,
+            &raw mut raw_dlg,
+        );
+        if hr < 0 || raw_dlg.is_null() {
+            return None;
+        }
+        let dlg = ComPtr(raw_dlg);
+        let vtbl = (*dlg.0.cast::<ComObject>()).vtbl;
+
+        // IFileDialog::GetOptions (index 10) / SetOptions (index 9)
+        let get_options: unsafe extern "system" fn(*mut std::ffi::c_void, *mut DWORD) -> HRESULT =
+            std::mem::transmute(*vtbl.add(10));
+        let set_options: unsafe extern "system" fn(*mut std::ffi::c_void, DWORD) -> HRESULT =
+            std::mem::transmute(*vtbl.add(9));
+        let mut opts: DWORD = 0;
+        if get_options(dlg.0, &raw mut opts) < 0 {
+            return None;
+        }
+        if set_options(
+            dlg.0,
+            opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+        ) < 0
+        {
+            return None;
+        }
+
+        // IFileDialog::SetTitle (index 17)
+        let set_title: unsafe extern "system" fn(*mut std::ffi::c_void, *const u16) -> HRESULT =
+            std::mem::transmute(*vtbl.add(17));
+        let title_w = to_wide(title);
+        let _ = set_title(dlg.0, title_w.as_ptr());
+
+        // 初期フォルダが指定されていれば IShellItem を作って SetFolder (index 12)
+        if let Some(dir) = initial_dir {
+            let dir_w = to_wide(dir);
+            let mut raw_init_item: *mut std::ffi::c_void = null_mut();
+            let hr_item = SHCreateItemFromParsingName(
+                dir_w.as_ptr(),
+                null_mut(),
+                &raw const IID_ISHELL_ITEM,
+                &raw mut raw_init_item,
+            );
+            if hr_item >= 0 && !raw_init_item.is_null() {
+                let init_item = ComPtr(raw_init_item);
+                let set_folder: unsafe extern "system" fn(
+                    *mut std::ffi::c_void,
+                    *mut std::ffi::c_void,
+                ) -> HRESULT = std::mem::transmute(*vtbl.add(12));
+                let _ = set_folder(dlg.0, init_item.0);
+            }
+        }
+
+        // IModalWindow::Show (index 3)
+        let show: unsafe extern "system" fn(*mut std::ffi::c_void, HWND) -> HRESULT =
+            std::mem::transmute(*vtbl.add(3));
+        let hr_show = show(dlg.0, hwnd);
+        if hr_show == HRESULT_ERROR_CANCELLED {
+            return Some(None);
+        }
+        if hr_show < 0 {
+            return None;
+        }
+
+        // IFileDialog::GetResult (index 20)
+        let get_result: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *mut *mut std::ffi::c_void,
+        ) -> HRESULT = std::mem::transmute(*vtbl.add(20));
+        let mut raw_result: *mut std::ffi::c_void = null_mut();
+        if get_result(dlg.0, &raw mut raw_result) < 0 || raw_result.is_null() {
+            return Some(None);
+        }
+        let result_item = ComPtr(raw_result);
+        let item_vtbl = (*result_item.0.cast::<ComObject>()).vtbl;
+
+        // IShellItem::GetDisplayName (index 5)
+        let get_display_name: unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            i32,
+            *mut *mut u16,
+        ) -> HRESULT = std::mem::transmute(*item_vtbl.add(5));
+        let mut raw_path: *mut u16 = null_mut();
+        if get_display_name(result_item.0, SIGDN_FILESYSPATH, &raw mut raw_path) < 0
+            || raw_path.is_null()
+        {
+            return Some(None);
+        }
+        let mut len = 0usize;
+        while *raw_path.add(len) != 0 && len < 32768 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(raw_path, len);
+        let path = String::from_utf16_lossy(slice);
+        CoTaskMemFree(raw_path.cast());
+        if path.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(path))
+        }
+    }
+}
+
+struct ComUninitGuard(bool);
+
+impl Drop for ComUninitGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+/// フォルダ選択ダイアログを表示する（`IFileOpenDialog` 優先、失敗時は旧式 `SHBrowseForFolderW` へフォールバック）。
 pub fn pick_folder(hwnd: HWND, title: &str, initial_path: Option<&str>) -> Option<String> {
+    let resolved_init = initial_path.and_then(resolve_existing_dir);
+    if let Some(modern_res) = pick_folder_modern(hwnd, title, resolved_init.as_deref()) {
+        return modern_res;
+    }
+
     let title_w = to_wide(title);
-    let init_wide = initial_path
-        .and_then(resolve_existing_dir)
-        .map(|p| to_wide(&p));
+    let init_wide = resolved_init.map(|p| to_wide(&p));
     let mut display_buf = vec![0u16; 32768];
     let mut bi = BROWSEINFOW {
         hwndOwner: hwnd,
@@ -201,20 +374,12 @@ pub fn show_exit_code_help(hwnd: HWND) {
     );
 }
 
-pub fn show_about_dialog(hwnd: HWND, config_path: &str, logs_dir: &str, is_elevated: bool) {
-    let priv_label = if is_elevated {
-        "管理者権限"
-    } else {
-        "通常権限"
-    };
+pub fn show_about_dialog(hwnd: HWND) {
     let msg = format!(
-        "Robocopy-GUI v{APP_VERSION}\r\n\
+        "ソフトウェア名: Robocopy-GUI\r\n\
          作成者: NRO / Antigravity\r\n\
-         実行権限: {priv_label}\r\n\r\n\
-         Windows 標準 robocopy.exe 用の安全・軽量ポータブルGUIラッパーです。\r\n\
-         レジストリを一切使用せず、設定とログを実行ファイル同階層に保持します。\r\n\r\n\
-         設定ファイル: {config_path}\r\n\
-         ログ出力先: {logs_dir}"
+         バージョン: v{APP_VERSION}\r\n\
+         ライセンス: MIT License"
     );
     show_simple_task_dialog(
         hwnd,
@@ -223,6 +388,33 @@ pub fn show_about_dialog(hwnd: HWND, config_path: &str, logs_dir: &str, is_eleva
         &msg,
         TD_INFORMATION_ICON,
     );
+}
+
+/// `https://` スキーム限定で外部 URL を既定ブラウザで開く。
+pub fn open_https_url(hwnd: HWND, url: &str) {
+    if !url.starts_with("https://") {
+        show_error_box(hwnd, "URL エラー", "許可されていない URL 形式です。");
+        return;
+    }
+    let op_w = to_wide("open");
+    let url_w = to_wide(url);
+    let ret = unsafe {
+        ShellExecuteW(
+            hwnd,
+            op_w.as_ptr(),
+            url_w.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOW,
+        )
+    };
+    if (ret as isize) <= 32 {
+        show_error_box(
+            hwnd,
+            "ブラウザ起動エラー",
+            &format!("ページを開けませんでした: {url}"),
+        );
+    }
 }
 
 /// 破壊的操作・完了後シャットダウン等の実行前確認ダイアログ（既定フォーカスはキャンセル）。

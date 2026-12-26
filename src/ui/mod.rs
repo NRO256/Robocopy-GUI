@@ -1,11 +1,13 @@
 pub(crate) mod dialogs;
 pub(crate) mod menu;
 pub(crate) mod theme;
+pub(crate) mod uia;
 pub(crate) mod window;
 
 use std::ptr::null_mut;
 
 use crate::app::AppState;
+use crate::domain::profile::WindowGeometry;
 use crate::infra::storage::{PortablePaths, load_and_cleanup_handoff, load_config};
 use crate::infra::system::is_process_elevated;
 use crate::infra::win32_ffi::*;
@@ -14,6 +16,66 @@ use window::{APP_STATE, main_wnd_proc};
 
 pub const WINDOW_CLASS_NAME: &str = "RobocopyGuiMainWindowClass";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// 保存済みウィンドウ矩形を接続モニターの作業領域内へ安全にクランプする。
+pub(crate) fn clamp_window_rect_to_work_area(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    work: RECT,
+    min_w: i32,
+    min_h: i32,
+) -> (i32, i32, i32, i32) {
+    let work_w = (work.right - work.left).max(320);
+    let work_h = (work.bottom - work.top).max(240);
+    let eff_min_w = min_w.min(work_w);
+    let eff_min_h = min_h.min(work_h);
+    let clamped_w = w.clamp(eff_min_w, work_w);
+    let clamped_h = h.clamp(eff_min_h, work_h);
+    let max_x = (work.right - clamped_w).max(work.left);
+    let max_y = (work.bottom - clamped_h).max(work.top);
+    let clamped_x = x.clamp(work.left, max_x);
+    let clamped_y = y.clamp(work.top, max_y);
+    (clamped_x, clamped_y, clamped_w, clamped_h)
+}
+
+fn resolve_initial_window_bounds(
+    geom: &WindowGeometry,
+    sys_dpi: u32,
+) -> (i32, i32, i32, i32, bool) {
+    let default_w = scale_dpi(1020, sys_dpi);
+    let default_h = scale_dpi(760, sys_dpi);
+    let min_w = scale_dpi(920, sys_dpi);
+    let min_h = scale_dpi(680, sys_dpi);
+
+    if let (Some(x), Some(y), Some(w), Some(h)) = (geom.x, geom.y, geom.width, geom.height)
+        && w > 0
+        && h > 0
+    {
+        let probe = RECT {
+            left: x,
+            top: y,
+            right: x.saturating_add(w),
+            bottom: y.saturating_add(h),
+        };
+        let mon = unsafe { MonitorFromRect(&raw const probe, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO::default();
+        if mon != 0 && unsafe { GetMonitorInfoW(mon, &raw mut mi) } != 0 {
+            let (cx, cy, cw, ch) =
+                clamp_window_rect_to_work_area(x, y, w, h, mi.rcWork, min_w, min_h);
+            return (cx, cy, cw, ch, geom.maximized);
+        }
+    }
+
+    (
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        default_w,
+        default_h,
+        geom.maximized,
+    )
+}
 
 pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> Result<(), String> {
     let is_handoff = is_restarted || handoff_path.is_some();
@@ -27,10 +89,12 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
         let existing = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
         if existing != 0 {
             unsafe {
+                let popup = GetLastActivePopup(existing);
+                let target = if popup != 0 { popup } else { existing };
                 if IsIconic(existing) != 0 {
                     ShowWindow(existing, SW_RESTORE);
                 }
-                SetForegroundWindow(existing);
+                SetForegroundWindow(target);
             }
             return Ok(());
         }
@@ -66,6 +130,7 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
         format!("Robocopy-GUI v{APP_VERSION}")
     };
 
+    let saved_window = config.window;
     APP_STATE.with(|cell| {
         *cell.borrow_mut() = Some(AppState::new(config, paths, elevated));
     });
@@ -102,8 +167,8 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
     }
 
     let sys_dpi = unsafe { GetDpiForSystem() }.max(96);
-    let init_w = scale_dpi(1020, sys_dpi);
-    let init_h = scale_dpi(760, sys_dpi);
+    let (init_x, init_y, init_w, init_h, start_maximized) =
+        resolve_initial_window_bounds(&saved_window, sys_dpi);
 
     let hwnd = unsafe {
         CreateWindowExW(
@@ -111,8 +176,8 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
             class_w.as_ptr(),
             title_w.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            init_x,
+            init_y,
             init_w,
             init_h,
             0,
@@ -127,19 +192,18 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
     }
 
     apply_rounded_corners(hwnd);
-    if app_icons.large != 0 {
-        unsafe {
-            SendMessageW(hwnd, WM_SETICON, ICON_BIG, app_icons.large as LPARAM);
-        }
-    }
-    if app_icons.small != 0 {
-        unsafe {
-            SendMessageW(hwnd, WM_SETICON, ICON_SMALL, app_icons.small as LPARAM);
-        }
-    }
+    // アイコンは WM_CREATE 内で UiHandles が DPI に応じて設定・保持するため、ここでは二重設定しない。
+    drop(app_icons);
 
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(
+            hwnd,
+            if start_maximized {
+                SW_SHOWMAXIMIZED
+            } else {
+                SW_SHOW
+            },
+        );
         UpdateWindow(hwnd);
     }
 
@@ -154,6 +218,7 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
             break;
         }
         if msg.message == WM_KEYDOWN
+            && unsafe { IsWindowEnabled(hwnd) } != 0
             && unsafe { GetKeyState(VK_CONTROL) } < 0
             && unsafe { GetKeyState(VK_MENU) } >= 0
         {
@@ -330,6 +395,39 @@ mod tests {
         assert_eq!(
             classify_multiline_readonly_edit_key(WM_KEYDOWN, b'A' as WPARAM, false, false, false),
             MultilineReadOnlyEditAction::None
+        );
+    }
+
+    #[test]
+    fn clamp_window_rect_keeps_window_within_work_area_and_minimum_size() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(-500, -300, 1020, 760, work, 920, 680),
+            (0, 0, 1020, 760)
+        );
+        assert_eq!(
+            clamp_window_rect_to_work_area(1800, 900, 1020, 760, work, 920, 680),
+            (900, 280, 1020, 760)
+        );
+        assert_eq!(
+            clamp_window_rect_to_work_area(100, 100, 300, 200, work, 920, 680),
+            (100, 100, 920, 680)
+        );
+        // 狭小ワークエリアでもパニックしないこと
+        let tiny = RECT {
+            left: 0,
+            top: 0,
+            right: 800,
+            bottom: 600,
+        };
+        assert_eq!(
+            clamp_window_rect_to_work_area(50, 50, 1200, 900, tiny, 920, 680),
+            (0, 0, 800, 600)
         );
     }
 }
