@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use super::command::{CommandSpec, build_command_spec};
+use super::command::{CommandSpec, build_command_spec, is_disallowed_device_namespace};
 use super::profile::BackupProfile;
 use super::queue::ExecutionPlan;
 
@@ -89,13 +89,29 @@ impl PathInspector for FallbackPathInspector {
 
 /// 比較用の簡易正規化（`\\?\` プレフィックス除去、末尾 `\.` や `\` 整理）。
 pub fn normalize_for_compare(raw: &str) -> String {
-    let mut s = raw.trim().replace('/', "\\");
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    let mut s = unquoted.replace('/', "\\");
+    if is_disallowed_device_namespace(&s) {
+        return s;
+    }
     if s.get(..8)
         .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"))
     {
         s = format!("\\\\{}", &s[8..]);
     } else if let Some(stripped) = s.strip_prefix("\\\\?\\") {
-        s = stripped.to_string();
+        let b = stripped.as_bytes();
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\')
+        {
+            s = stripped.to_string();
+        }
     }
     if s.ends_with("\\.") && s.len() == 4 && s.as_bytes()[1] == b':' {
         s.pop(); // "D:\." -> "D:\"
@@ -114,6 +130,9 @@ pub fn normalize_for_compare(raw: &str) -> String {
 
 /// ドライブ直下、UNC共有ルート直下、または既知OS重要フォルダかどうか判定する。
 pub fn is_root_or_known_critical(canonical_path: &str) -> bool {
+    if is_disallowed_device_namespace(canonical_path) {
+        return true;
+    }
     let norm = normalize_for_compare(canonical_path);
     let bytes = norm.as_bytes();
     // ドライブルート: "C:\" or "C:"
@@ -132,21 +151,40 @@ pub fn is_root_or_known_critical(canonical_path: &str) -> bool {
     }
 
     let lower = norm.to_lowercase();
+    let is_eq_or_sub = |path_lower: &str, base_lower: &str| -> bool {
+        if base_lower.is_empty() {
+            return false;
+        }
+        path_lower == base_lower
+            || path_lower
+                .strip_prefix(base_lower)
+                .is_some_and(|rest| rest.starts_with('\\'))
+    };
+
+    // OS・システム領域はその配下（例: C:\Windows\System32）も含めて破壊的操作をブロックする
     for env_key in [
         "SystemRoot",
         "WINDIR",
         "ProgramFiles",
         "ProgramFiles(x86)",
         "ProgramData",
-        "USERPROFILE",
     ] {
         if let Ok(val) = std::env::var(env_key) {
             let env_norm = normalize_for_compare(&val).to_lowercase();
-            if !env_norm.is_empty() && lower == env_norm {
+            if is_eq_or_sub(&lower, &env_norm) {
                 return true;
             }
         }
     }
+
+    // USERPROFILE は直下（ユーザーフォルダ丸ごと）のみ保護し、配下ドキュメント等のバックアップは妨げない
+    if let Ok(val) = std::env::var("USERPROFILE") {
+        let env_norm = normalize_for_compare(&val).to_lowercase();
+        if !env_norm.is_empty() && lower == env_norm {
+            return true;
+        }
+    }
+
     // Users ルート（例: C:\Users）
     if let Ok(sys_drive) = std::env::var("SystemDrive") {
         let users_root = format!("{}\\users", sys_drive.trim_end_matches('\\')).to_lowercase();
@@ -249,6 +287,19 @@ pub fn validate_single_profile(
         (field, e.message)
     })?;
 
+    if spec.normalized_source.is_empty() {
+        return Err((
+            FocusField::Source,
+            "コピー元フォルダが指定されていません。".to_string(),
+        ));
+    }
+    if spec.normalized_dest.is_empty() {
+        return Err((
+            FocusField::Destination,
+            "コピー先フォルダが指定されていません。".to_string(),
+        ));
+    }
+
     if !inspector.dir_exists(&spec.normalized_source) {
         return Err((
             FocusField::Source,
@@ -261,10 +312,10 @@ pub fn validate_single_profile(
 
     let src_canon = inspector
         .resolve_canonical_path(&spec.normalized_source)
-        .unwrap_or_else(|_| normalize_for_compare(&spec.normalized_source));
+        .map_err(|msg| (FocusField::Source, msg))?;
     let dst_canon = inspector
         .resolve_canonical_path(&spec.normalized_dest)
-        .unwrap_or_else(|_| normalize_for_compare(&spec.normalized_dest));
+        .map_err(|msg| (FocusField::Destination, msg))?;
 
     if inspector.paths_equal_ci(&src_canon, &dst_canon) {
         return Err((
@@ -488,5 +539,94 @@ mod tests {
         let err_unc = validate_single_profile(&p_unc, false, &inspector, false)
             .expect_err("UNC root move source must fail");
         assert_eq!(err_unc.0, FocusField::Source);
+    }
+
+    #[test]
+    fn rejects_destructive_ops_on_critical_system_subdirectories() {
+        let inspector = ExistingDirMockInspector;
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let sys32 = format!("{}\\System32", sys_root.trim_end_matches('\\'));
+        let p_mir = BackupProfile {
+            source: "D:\\BackupSrc".into(),
+            destination: sys32.clone(),
+            copy_mode: CopyMode::Mirror,
+            ..Default::default()
+        };
+        let err_mir = validate_single_profile(&p_mir, false, &inspector, false)
+            .expect_err("MIR to System32 must fail");
+        assert_eq!(err_mir.0, FocusField::Destination);
+
+        let p_move = BackupProfile {
+            source: sys32,
+            destination: "D:\\BackupDst".into(),
+            copy_mode: CopyMode::Move,
+            ..Default::default()
+        };
+        let err_move = validate_single_profile(&p_move, false, &inspector, false)
+            .expect_err("MOVE from System32 must fail");
+        assert_eq!(err_move.0, FocusField::Source);
+    }
+
+    #[test]
+    fn phase1_blocks_device_namespaces_relative_paths_and_canonical_errors() {
+        let inspector = ExistingDirMockInspector;
+        for bad in [
+            r"\\.\C:\Windows",
+            r"\??\C:\Windows",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows",
+            r"C:Windows",
+            r"..\Windows",
+        ] {
+            let p = BackupProfile {
+                source: r"D:\BackupSrc".into(),
+                destination: bad.into(),
+                copy_mode: CopyMode::Mirror,
+                ..Default::default()
+            };
+            let plan = ExecutionPlan::single(p, false, false);
+            let res = validate_execution_plan(&plan, &inspector, false);
+            assert!(!res.is_ok(), "must reject path: {bad}");
+        }
+
+        // Bat export validation rejects critical system directory
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let p_crit = BackupProfile {
+            source: r"D:\BackupSrc".into(),
+            destination: sys_root,
+            copy_mode: CopyMode::Mirror,
+            ..Default::default()
+        };
+        let plan_crit = ExecutionPlan::single(p_crit, false, false);
+        assert!(!validate_execution_plan(&plan_crit, &inspector, false).is_ok());
+
+        struct FailingResolveInspector;
+        impl PathInspector for FailingResolveInspector {
+            fn dir_exists(&self, _path: &str) -> bool {
+                true
+            }
+            fn is_dir_empty(&self, _path: &str) -> Option<bool> {
+                Some(false)
+            }
+            fn resolve_canonical_path(&self, _path: &str) -> Result<String, String> {
+                Err("実体パス解決失敗".to_string())
+            }
+            fn paths_equal_ci(&self, _a: &str, _b: &str) -> bool {
+                false
+            }
+            fn is_ancestor_ci(&self, _ancestor: &str, _child: &str) -> bool {
+                false
+            }
+            fn is_critical_system_dir(&self, _canonical_path: &str) -> bool {
+                false
+            }
+        }
+        let p_ok_syntax = BackupProfile {
+            source: r"C:\Src".into(),
+            destination: r"D:\Dst".into(),
+            ..Default::default()
+        };
+        let err = validate_single_profile(&p_ok_syntax, false, &FailingResolveInspector, false)
+            .expect_err("resolve error must not be swallowed");
+        assert_eq!(err.0, FocusField::Source);
     }
 }

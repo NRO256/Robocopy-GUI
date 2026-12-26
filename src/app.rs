@@ -1,4 +1,5 @@
 use std::sync::mpsc::{self, Receiver};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::domain::command::{build_command_spec, suggest_job_name};
@@ -10,6 +11,9 @@ use crate::infra::runner::{ActiveCancelHandle, RunnerEvent, spawn_robocopy_job};
 use crate::infra::storage::{PortablePaths, save_config, write_execution_log};
 use crate::infra::system::Win32PathInspector;
 use crate::infra::win32_ffi::{ExecutionStateGuard, HWND, UINT, format_local_timestamps};
+
+const MAX_FULL_LOG_LINES: usize = 50_000;
+const MAX_FULL_LOG_BYTES: usize = 16 * 1024 * 1024;
 
 /// アプリ全体の実行状態。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,9 +41,14 @@ pub struct AppState {
     pub current_job_idx: usize,
     pub outcomes: Vec<JobOutcome>,
     pub full_log_lines: Vec<String>,
+    full_log_bytes: usize,
+    full_log_truncated: bool,
     pub run_started_at: Option<Instant>,
     pub active_cancel: Option<ActiveCancelHandle>,
     pub runner_rx: Option<Receiver<RunnerEvent>>,
+    pub worker_thread: Option<JoinHandle<()>>,
+    pub closing_after_cancel: bool,
+    pub close_wait_ticks: u32,
     pub exec_guard: Option<ExecutionStateGuard>,
     pub is_syncing_ui: bool,
     pub status_text: String,
@@ -49,7 +58,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(config: AppConfig, paths: PortablePaths, is_elevated: bool) -> Self {
-        let next_queue_id = config.queue.iter().map(|q| q.id).max().unwrap_or(0) + 1;
+        let next_queue_id = config
+            .queue
+            .iter()
+            .map(|q| q.id)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
         Self {
             config,
             paths,
@@ -60,9 +75,14 @@ impl AppState {
             current_job_idx: 0,
             outcomes: Vec::new(),
             full_log_lines: Vec::new(),
+            full_log_bytes: 0,
+            full_log_truncated: false,
             run_started_at: None,
             active_cancel: None,
             runner_rx: None,
+            worker_thread: None,
+            closing_after_cancel: false,
+            close_wait_ticks: 0,
             exec_guard: None,
             is_syncing_ui: false,
             status_text: "待機中".to_string(),
@@ -93,34 +113,40 @@ impl AppState {
         }
     }
 
-    /// 現在のフォームを新しいプリセットとして保存する。
+    /// 現在のフォームを新しいプリセットとして保存する（保存成功時のみ状態更新）。
     pub fn save_as_new_preset(&mut self, name: String) -> Result<(), String> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err("プリセット名を入力してください。".to_string());
         }
-        let mut p = self.config.last_form.clone();
+        let mut next_cfg = self.config.clone();
+        let mut p = next_cfg.last_form.clone();
         p.name = trimmed.to_string();
-        self.config.last_form.name = trimmed.to_string();
-        self.config.profiles.push(p);
-        self.config.selected_preset_index = self.config.profiles.len() - 1;
-        save_config(&self.paths.config_path, &self.config)
+        next_cfg.last_form.name = trimmed.to_string();
+        next_cfg.profiles.push(p);
+        next_cfg.selected_preset_index = next_cfg.profiles.len() - 1;
+        save_config(&self.paths.config_path, &next_cfg)?;
+        self.config = next_cfg;
+        Ok(())
     }
 
-    /// 選択中プリセットを現在のフォーム内容で上書き保存する。
+    /// 選択中プリセットを現在のフォーム内容で上書き保存する（保存成功時のみ状態更新）。
     pub fn overwrite_current_preset(&mut self) -> Result<(), String> {
         let idx = self.config.selected_preset_index;
         if idx >= self.config.profiles.len() {
             return Err("上書き対象のプリセットがありません。".to_string());
         }
-        let existing_name = self.config.profiles[idx].name.clone();
-        let mut updated = self.config.last_form.clone();
+        let mut next_cfg = self.config.clone();
+        let existing_name = next_cfg.profiles[idx].name.clone();
+        let mut updated = next_cfg.last_form.clone();
         updated.name = existing_name;
-        self.config.profiles[idx] = updated;
-        save_config(&self.paths.config_path, &self.config)
+        next_cfg.profiles[idx] = updated;
+        save_config(&self.paths.config_path, &next_cfg)?;
+        self.config = next_cfg;
+        Ok(())
     }
 
-    /// 選択中プリセットを削除する（最低1件は残す）。
+    /// 選択中プリセットを削除する（最低1件は残し、保存成功時のみ状態更新）。
     pub fn delete_current_preset(&mut self) -> Result<(), String> {
         if self.config.profiles.len() <= 1 {
             return Err("最後のプリセットは削除できません。".to_string());
@@ -129,10 +155,16 @@ impl AppState {
         if idx >= self.config.profiles.len() {
             return Err("削除対象が見つかりません。".to_string());
         }
-        self.config.profiles.remove(idx);
-        let new_idx = idx.min(self.config.profiles.len() - 1);
-        self.select_preset(new_idx);
-        save_config(&self.paths.config_path, &self.config)
+        let mut next_cfg = self.config.clone();
+        next_cfg.profiles.remove(idx);
+        let new_idx = idx.min(next_cfg.profiles.len() - 1);
+        next_cfg.selected_preset_index = new_idx;
+        next_cfg.last_form = next_cfg.profiles[new_idx].clone();
+        save_config(&self.paths.config_path, &next_cfg)?;
+        self.config = next_cfg;
+        self.shutdown_after_completion = false;
+        self.editing_queue_id = None;
+        Ok(())
     }
 
     /// コピー元とコピー先を入れ替える。
@@ -146,7 +178,7 @@ impl AppState {
     /// 現在の編集内容をバックアップキュー末尾へ追加する。
     pub fn add_current_to_queue(&mut self) -> usize {
         let id = self.next_queue_id;
-        self.next_queue_id += 1;
+        self.next_queue_id = self.next_queue_id.saturating_add(1);
         let trimmed_name = self.config.last_form.name.trim();
         let has_paths = !self.config.last_form.source.trim().is_empty()
             || !self.config.last_form.destination.trim().is_empty();
@@ -207,7 +239,7 @@ impl AppState {
     pub fn duplicate_queue_item(&mut self, index: usize) -> Option<usize> {
         let orig = self.config.queue.get(index)?.clone();
         let id = self.next_queue_id;
-        self.next_queue_id += 1;
+        self.next_queue_id = self.next_queue_id.saturating_add(1);
         let mut dup = orig;
         dup.id = id;
         dup.name = format!("{} (コピー)", dup.name);
@@ -339,6 +371,35 @@ impl AppState {
     pub fn clear_log_buffer(&mut self) {
         self.full_log_lines.clear();
         self.full_log_lines.shrink_to_fit();
+        self.full_log_bytes = 0;
+        self.full_log_truncated = false;
+    }
+
+    fn push_full_log_line_with_limit(&mut self, line: String, max_lines: usize, max_bytes: usize) {
+        if self.full_log_truncated {
+            return;
+        }
+        let next_bytes = self.full_log_bytes.saturating_add(line.len());
+        if self.full_log_lines.len() >= max_lines || next_bytes > max_bytes {
+            self.full_log_lines.push(
+                "[通知] ログがメモリ上限に達したため以降の自動保存バッファ追記を省略しました。"
+                    .to_string(),
+            );
+            self.full_log_truncated = true;
+            return;
+        }
+        self.full_log_bytes = next_bytes;
+        self.full_log_lines.push(line);
+    }
+
+    fn push_full_log_lines(&mut self, lines: &[String]) {
+        for line in lines {
+            self.push_full_log_line_with_limit(
+                line.clone(),
+                MAX_FULL_LOG_LINES,
+                MAX_FULL_LOG_BYTES,
+            );
+        }
     }
 
     /// 検証済み実行計画を開始する。戻り値はログ欄初期行。
@@ -348,6 +409,9 @@ impl AppState {
         hwnd: HWND,
         wm_notify: UINT,
     ) -> Vec<String> {
+        if self.is_busy() || plan.jobs.is_empty() {
+            return Vec::new();
+        }
         if plan.is_queue_mode {
             for item in &mut self.config.queue {
                 item.status = if item.enabled {
@@ -369,7 +433,7 @@ impl AppState {
         self.active_plan = Some(plan);
         self.current_job_idx = 0;
         self.outcomes.clear();
-        self.full_log_lines.clear();
+        self.clear_log_buffer();
         self.run_started_at = Some(Instant::now());
         self.phase = RunPhase::Running;
         self.exec_guard = Some(ExecutionStateGuard::acquire());
@@ -384,7 +448,7 @@ impl AppState {
             "=== Robocopy-GUI {mode_str} 開始 ({readable}, 対象 {total} 件) ==="
         )];
         if self.should_accumulate_full_log() {
-            self.full_log_lines.extend(header.clone());
+            self.push_full_log_lines(&header);
         }
 
         let mut start_lines = header;
@@ -399,7 +463,9 @@ impl AppState {
         };
         let total = plan.jobs.len();
         let idx = self.current_job_idx;
-        let job = &plan.jobs[idx];
+        let Some(job) = plan.jobs.get(idx) else {
+            return Vec::new();
+        };
 
         if let Some(q_idx) = job.queue_index
             && let Some(item) = self.config.queue.get_mut(q_idx)
@@ -425,7 +491,7 @@ impl AppState {
                     err.message
                 )];
                 if accumulate_log {
-                    self.full_log_lines.extend(lines.clone());
+                    self.push_full_log_lines(&lines);
                 }
                 let (tx, rx) = mpsc::channel();
                 let _ = tx.send(RunnerEvent::JobFinished(JobOutcome::SpawnError(
@@ -455,16 +521,23 @@ impl AppState {
             format!("コマンド: {}", spec.display_command),
         ];
         if accumulate_log {
-            self.full_log_lines.extend(job_header.clone());
+            self.push_full_log_lines(&job_header);
         }
 
         let (tx, rx) = mpsc::channel();
         let cancel = ActiveCancelHandle::new();
         self.runner_rx = Some(rx);
         self.active_cancel = Some(cancel.clone());
-        spawn_robocopy_job(hwnd, wm_notify, spec.args, tx, cancel);
+        self.worker_thread = Some(spawn_robocopy_job(hwnd, wm_notify, spec.args, tx, cancel));
 
         job_header
+    }
+
+    /// 終了済みまたは停止要求後のワーカースレッドを回収する。
+    pub fn take_and_join_worker(&mut self) {
+        if let Some(handle) = self.worker_thread.take() {
+            let _ = handle.join();
+        }
     }
 
     /// 実行中止を要求する。
@@ -504,9 +577,6 @@ impl AppState {
             while let Ok(ev) = rx.try_recv() {
                 match ev {
                     RunnerEvent::LogLines(lines) => {
-                        if accumulate_log {
-                            self.full_log_lines.extend(lines.iter().cloned());
-                        }
                         new_lines.extend(lines);
                     }
                     RunnerEvent::JobFinished(outcome) => {
@@ -514,6 +584,9 @@ impl AppState {
                     }
                 }
             }
+        }
+        if accumulate_log && !new_lines.is_empty() {
+            self.push_full_log_lines(&new_lines);
         }
 
         let mut queue_updated = false;
@@ -523,6 +596,7 @@ impl AppState {
 
         self.runner_rx = None;
         self.active_cancel = None;
+        self.take_and_join_worker();
 
         if let Some(plan) = self.active_plan.as_ref()
             && let Some(job) = plan.jobs.get(self.current_job_idx)
@@ -546,7 +620,7 @@ impl AppState {
             JobOutcome::SpawnError(err) => format!(">> 結果: 起動エラー ({err})"),
         };
         if accumulate_log {
-            self.full_log_lines.push(outcome_line.clone());
+            self.push_full_log_lines(std::slice::from_ref(&outcome_line));
         }
         new_lines.push(outcome_line);
 
@@ -585,7 +659,7 @@ impl AppState {
         let summary = summarize_plan(total_jobs, &self.outcomes, is_dry_run, shutdown_req);
         let footer = format!("=== {} ===", summary.summary_line);
         if accumulate_log {
-            self.full_log_lines.push(footer.clone());
+            self.push_full_log_lines(std::slice::from_ref(&footer));
         }
         new_lines.push(footer);
 
@@ -618,7 +692,7 @@ impl AppState {
             }
         }
 
-        self.full_log_lines = Vec::new();
+        self.clear_log_buffer();
         self.outcomes = Vec::new();
 
         let report = FinishedExecutionReport { summary };
@@ -749,5 +823,74 @@ mod tests {
         assert!(!st.is_current_preset_modified());
         st.config.last_form.name = "一時ジョブ名".into();
         assert!(!st.is_current_preset_modified());
+    }
+
+    #[test]
+    fn full_log_buffer_enforces_line_and_byte_limits_without_unbounded_growth() {
+        let mut st = make_test_state();
+        st.push_full_log_line_with_limit("line1".into(), 2, 100);
+        st.push_full_log_line_with_limit("line2".into(), 2, 100);
+        st.push_full_log_line_with_limit("line3".into(), 2, 100);
+        st.push_full_log_line_with_limit("line4".into(), 2, 100);
+
+        assert!(st.full_log_truncated);
+        assert_eq!(st.full_log_lines.len(), 3);
+        assert!(st.full_log_lines[2].contains("メモリ上限"));
+
+        st.clear_log_buffer();
+        assert!(!st.full_log_truncated);
+        assert_eq!(st.full_log_bytes, 0);
+        assert!(st.full_log_lines.is_empty());
+
+        st.push_full_log_line_with_limit("12345".into(), 100, 8);
+        st.push_full_log_line_with_limit("67890".into(), 100, 8);
+        assert!(st.full_log_truncated);
+        assert_eq!(st.full_log_lines.len(), 2);
+    }
+
+    #[test]
+    fn phase4_preset_save_failure_leaves_memory_unchanged_and_guards_work() {
+        let mut paths = PortablePaths::resolve();
+        // ディレクトリパスを設定ファイル先にして保存を確実に失敗させる
+        paths.config_path = std::env::temp_dir();
+        let mut st = AppState::new(AppConfig::default(), paths, false);
+        let before_len = st.config.profiles.len();
+        let before_sel = st.config.selected_preset_index;
+
+        assert!(st.save_as_new_preset("失敗予定".into()).is_err());
+        assert_eq!(st.config.profiles.len(), before_len);
+        assert_eq!(st.config.selected_preset_index, before_sel);
+
+        st.config.last_form.source = r"C:\Changed".into();
+        assert!(st.overwrite_current_preset().is_err());
+        assert_ne!(st.config.profiles[before_sel].source, r"C:\Changed");
+
+        assert!(st.delete_current_preset().is_err());
+        assert_eq!(st.config.profiles.len(), before_len);
+
+        // 空実行計画は Idle のまま
+        let empty_plan = ExecutionPlan {
+            jobs: Vec::new(),
+            is_queue_mode: true,
+            is_dry_run: true,
+            continue_on_error: true,
+            shutdown_after_completion: false,
+        };
+        assert!(st.begin_execution(empty_plan, 0, 0).is_empty());
+        assert!(!st.is_busy());
+
+        // u64::MAX の飽和加算でパニックしないこと
+        let mut cfg_max = AppConfig::default();
+        cfg_max.queue.push(QueueItem {
+            id: u64::MAX,
+            enabled: true,
+            name: "max".into(),
+            profile: BackupProfile::default(),
+            status: QueueStatus::Pending,
+        });
+        let mut st_max = AppState::new(cfg_max, PortablePaths::resolve(), false);
+        assert_eq!(st_max.next_queue_id, u64::MAX);
+        st_max.add_current_to_queue();
+        assert_eq!(st_max.next_queue_id, u64::MAX);
     }
 }

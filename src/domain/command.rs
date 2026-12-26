@@ -32,6 +32,45 @@ pub struct CommandSpec {
     pub uses_zb_privilege: bool,
 }
 
+/// Win32 デバイス名前空間（`\\.\`・`\??\`・`\Device\`・`\\?\GLOBALROOT\` 等）かどうか判定する。
+pub fn is_disallowed_device_namespace(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim()
+        .replace('/', "\\");
+    if inner.is_empty() {
+        return false;
+    }
+    if inner == "\\\\." || inner.starts_with("\\\\.\\") {
+        return true;
+    }
+    if inner == "\\??" || inner.starts_with("\\??\\") {
+        return true;
+    }
+    let lower = inner.to_ascii_lowercase();
+    if lower == "\\device" || lower.starts_with("\\device\\") {
+        return true;
+    }
+    if let Some(after_q) = inner.strip_prefix("\\\\?\\") {
+        if after_q
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("UNC\\"))
+        {
+            return false;
+        }
+        let b = after_q.as_bytes();
+        let is_drive_prefixed = b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\');
+        return !is_drive_prefixed;
+    }
+    false
+}
+
 /// パスを robocopy 向けに安全正規化する。
 /// - 末尾バックスラッシュによる `\"` エスケープ事故を防止する。
 /// - ドライブルート `X:\` / `X:` は `X:\.` へ正規化する（`X:` カレントディレクトリ誤解釈を防止）。
@@ -48,6 +87,9 @@ pub fn normalize_robocopy_path(raw: &str) -> String {
     if unquoted.is_empty() {
         return String::new();
     }
+    if is_disallowed_device_namespace(&unquoted) {
+        return unquoted;
+    }
 
     if unquoted
         .get(..8)
@@ -55,7 +97,14 @@ pub fn normalize_robocopy_path(raw: &str) -> String {
     {
         unquoted = format!("\\\\{}", &unquoted[8..]);
     } else if let Some(stripped) = unquoted.strip_prefix("\\\\?\\") {
-        unquoted = stripped.to_string();
+        let b = stripped.as_bytes();
+        if b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'\\')
+        {
+            unquoted = stripped.to_string();
+        }
     }
 
     let bytes = unquoted.as_bytes();
@@ -78,20 +127,196 @@ pub fn normalize_robocopy_path(raw: &str) -> String {
     unquoted.trim_end_matches('\\').to_string()
 }
 
-/// `/XD` 用の区切りパーサ（空白を含むフォルダ名を壊さないよう `;` と改行のみで分割）。
+fn is_disallowed_control_char(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')
+}
+
+/// `/XD` 用の厳密パーサ（クォート内 `;` を保護し、スイッチ誤解釈や不正クォート・制御文字を拒否する）。
+pub fn parse_xd_items_strict(raw: &str) -> Result<Vec<String>, String> {
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut had_quotes = false;
+    let mut closed_quote = false;
+
+    let flush_item = |cur: &mut String,
+                      had_quotes: &mut bool,
+                      closed_quote: &mut bool,
+                      items: &mut Vec<String>|
+     -> Result<(), String> {
+        let trimmed = cur.trim().trim_end_matches(['\\', '/']).to_string();
+        if *had_quotes && trimmed.is_empty() {
+            return Err("/XD 除外フォルダに空のクォート指定は使用できません。".to_string());
+        }
+        if !trimmed.is_empty() {
+            if trimmed.starts_with('/') || trimmed.starts_with('-') {
+                return Err(format!(
+                    "/XD 除外フォルダに '/' または '-' で始まる値は指定できません（スイッチ注入防止）: {trimmed}"
+                ));
+            }
+            items.push(trimmed);
+        }
+        cur.clear();
+        *had_quotes = false;
+        *closed_quote = false;
+        Ok(())
+    };
+
+    for ch in raw.chars() {
+        if is_disallowed_control_char(ch) {
+            return Err("/XD 除外フォルダに制御文字は指定できません。".to_string());
+        }
+        match ch {
+            '\r' | '\n' => {
+                if in_quotes {
+                    return Err("/XD 除外フォルダのダブルクォート内で改行できません。".to_string());
+                }
+                flush_item(&mut cur, &mut had_quotes, &mut closed_quote, &mut items)?;
+            }
+            ';' if !in_quotes => {
+                flush_item(&mut cur, &mut had_quotes, &mut closed_quote, &mut items)?;
+            }
+            '"' => {
+                if in_quotes {
+                    in_quotes = false;
+                    closed_quote = true;
+                } else {
+                    if !cur.trim().is_empty() || closed_quote {
+                        return Err(
+                            "/XD 除外フォルダに不正な埋め込みダブルクォートが含まれています。"
+                                .to_string(),
+                        );
+                    }
+                    cur.clear();
+                    in_quotes = true;
+                    had_quotes = true;
+                }
+            }
+            c => {
+                if closed_quote {
+                    if c.is_whitespace() {
+                        continue;
+                    }
+                    return Err(
+                        "/XD 除外フォルダの閉じクォート後に余分な文字を指定できません。"
+                            .to_string(),
+                    );
+                }
+                cur.push(c);
+            }
+        }
+    }
+
+    if in_quotes {
+        return Err("/XD 除外フォルダのダブルクォートが閉じられていません。".to_string());
+    }
+    flush_item(&mut cur, &mut had_quotes, &mut closed_quote, &mut items)?;
+    Ok(items)
+}
+
+/// `/XD` 用の区切りパーサ（空白を含むフォルダ名を壊さないよう `;` と改行のみで分割、クォート内 `;` 保護）。
 pub fn parse_xd_items(raw: &str) -> Vec<String> {
-    raw.split([';', '\r', '\n'])
-        .map(|part| {
-            let t = part.trim();
-            t.strip_prefix('"')
-                .and_then(|s| s.strip_suffix('"'))
-                .unwrap_or(t)
-                .trim()
-                .trim_end_matches(['\\', '/'])
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
+    let mut items = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+
+    for ch in raw.chars() {
+        match ch {
+            '"' => in_quotes = !in_quotes,
+            ';' | '\r' | '\n' if !in_quotes => {
+                let t = cur.trim().trim_end_matches(['\\', '/']).to_string();
+                if !t.is_empty() {
+                    items.push(t);
+                }
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+    let t = cur.trim().trim_end_matches(['\\', '/']).to_string();
+    if !t.is_empty() {
+        items.push(t);
+    }
+    items
+}
+
+/// `/XF` 用の厳密パーサ（`;`・改行・クォート外空白に対応し、スイッチ誤解釈や不正クォート・制御文字を拒否する）。
+pub fn parse_xf_items_strict(raw: &str) -> Result<Vec<String>, String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut had_quotes = false;
+    let mut closed_quote = false;
+
+    let flush_item = |current: &mut String,
+                      had_quotes: &mut bool,
+                      closed_quote: &mut bool,
+                      items: &mut Vec<String>|
+     -> Result<(), String> {
+        let t = current.trim();
+        if *had_quotes && t.is_empty() {
+            return Err("/XF 除外ファイルに空のクォート指定は使用できません。".to_string());
+        }
+        if !t.is_empty() {
+            if t.starts_with('/') || t.starts_with('-') {
+                return Err(format!(
+                    "/XF 除外ファイルに '/' または '-' で始まる値は指定できません（スイッチ注入防止）: {t}"
+                ));
+            }
+            items.push(t.to_string());
+        }
+        current.clear();
+        *had_quotes = false;
+        *closed_quote = false;
+        Ok(())
+    };
+
+    for ch in raw.chars() {
+        if is_disallowed_control_char(ch) {
+            return Err("/XF 除外ファイルに制御文字は指定できません。".to_string());
+        }
+        match ch {
+            '"' => {
+                if in_quotes {
+                    in_quotes = false;
+                    closed_quote = true;
+                } else {
+                    if !current.is_empty() || closed_quote {
+                        return Err(
+                            "/XF 除外ファイルに不正な埋め込みダブルクォートが含まれています。"
+                                .to_string(),
+                        );
+                    }
+                    in_quotes = true;
+                    had_quotes = true;
+                }
+            }
+            ';' | '\r' | '\n' if !in_quotes => {
+                flush_item(&mut current, &mut had_quotes, &mut closed_quote, &mut items)?;
+            }
+            '\r' | '\n' => {
+                return Err("/XF 除外ファイルのダブルクォート内で改行できません。".to_string());
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                flush_item(&mut current, &mut had_quotes, &mut closed_quote, &mut items)?;
+            }
+            c => {
+                if closed_quote {
+                    return Err(
+                        "/XF 除外ファイルの閉じクォート後に区切り文字なしで文字を続けられません。"
+                            .to_string(),
+                    );
+                }
+                current.push(c);
+            }
+        }
+    }
+
+    if in_quotes {
+        return Err("/XF 除外ファイルのダブルクォートが閉じられていません。".to_string());
+    }
+    flush_item(&mut current, &mut had_quotes, &mut closed_quote, &mut items)?;
+    Ok(items)
 }
 
 /// `/XF` 用の区切りパーサ（`;`・改行・クォート外空白に対応）。
@@ -144,6 +369,57 @@ pub fn has_exclusion_token(raw: &str, token: &str, is_xd: bool) -> bool {
         .any(|x| x.eq_ignore_ascii_case(token))
 }
 
+/// 除外設定入力欄向けに1トークンを安全整形する（`/XF` の空白・タブ・`;` および `/XD` の `;` をクォート保護）。
+pub fn format_exclusion_token_for_input(token: &str, is_xd: bool) -> String {
+    let trimmed = token.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    let cleaned = if is_xd {
+        inner.trim_end_matches(['\\', '/'])
+    } else {
+        inner
+    };
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    let needs_quote = if is_xd {
+        cleaned.contains(';')
+    } else {
+        cleaned.contains([' ', '\t', ';'])
+    };
+    if needs_quote {
+        format!("\"{cleaned}\"")
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// 除外設定欄に既存重複を避けつつトークンを追記し、必要に応じてクォート保護した文字列を返す。
+pub fn append_exclusion_token(raw: &str, token: &str, is_xd: bool) -> String {
+    let clean = format_exclusion_token_for_input(token, is_xd);
+    let clean_unquoted = clean
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(&clean);
+    if clean_unquoted.is_empty() {
+        return raw.to_string();
+    }
+    let mut items = parse_exclusion_items(raw, is_xd);
+    if items.iter().any(|x| x.eq_ignore_ascii_case(clean_unquoted)) {
+        return raw.to_string();
+    }
+    items.push(clean_unquoted.to_string());
+    let formatted: Vec<String> = items
+        .into_iter()
+        .map(|item| format_exclusion_token_for_input(&item, is_xd))
+        .filter(|s| !s.is_empty())
+        .collect();
+    formatted.join(";")
+}
+
 /// 除外設定欄のトークンをトグルし、更新後の文字列と「追加されたか(true)/削除されたか(false)」を返す。
 pub fn toggle_exclusion_token(raw: &str, token: &str, is_xd: bool) -> (String, bool) {
     let mut items = parse_exclusion_items(raw, is_xd);
@@ -155,13 +431,8 @@ pub fn toggle_exclusion_token(raw: &str, token: &str, is_xd: bool) -> (String, b
     }
     let formatted: Vec<String> = items
         .into_iter()
-        .map(|item| {
-            if !is_xd && item.contains([' ', '\t']) {
-                format!("\"{item}\"")
-            } else {
-                item
-            }
-        })
+        .map(|item| format_exclusion_token_for_input(&item, is_xd))
+        .filter(|s| !s.is_empty())
         .collect();
     (formatted.join(";"), !existed)
 }
@@ -239,17 +510,36 @@ fn extract_switch_key(token: &str) -> Option<String> {
     Some(key.to_ascii_uppercase())
 }
 
-/// 表示用（プレビュー欄）の1引数クォート整形。
+/// 表示用（プレビュー欄）の1引数クォート整形（Windows `CommandLineToArgvW` 準拠）。
 pub fn quote_for_display(arg: &str) -> String {
-    if arg.is_empty() {
-        return "\"\"".to_string();
+    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\x0b', '"']) {
+        return arg.to_string();
     }
-    if arg.contains([' ', '\t', '"']) {
-        let escaped = arg.replace('"', "\\\"");
-        format!("\"{escaped}\"")
-    } else {
-        arg.to_string()
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+            backslashes = 0;
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
     }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// `.bat`（`cmd.exe`）用に1引数を安全整形する。改行や未エスケープ危険文字を拒否する。
@@ -284,11 +574,94 @@ pub fn format_bat_arg(arg: &str) -> Result<String, String> {
     }
 }
 
+fn validate_path_input(raw: &str, label: &str) -> Result<(), CommandBuildError> {
+    if raw.chars().any(is_disallowed_control_char) || raw.contains(['\r', '\n']) {
+        return Err(CommandBuildError {
+            message: format!("{label}に改行や制御文字は指定できません。"),
+            is_extra_args_error: false,
+        });
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.contains('"') {
+        return Err(CommandBuildError {
+            message: format!("{label}に不正なダブルクォート文字が含まれています。"),
+            is_extra_args_error: false,
+        });
+    }
+    if inner.is_empty() {
+        return Ok(());
+    }
+    if is_disallowed_device_namespace(inner) {
+        return Err(CommandBuildError {
+            message: format!(
+                "{label}に Win32 デバイス名前空間 (\\\\.\\, \\??\\, \\\\?\\GLOBALROOT\\, \\Device\\) は指定できません。"
+            ),
+            is_extra_args_error: false,
+        });
+    }
+
+    let unified = inner.replace('/', "\\");
+    let body = if unified
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("\\\\?\\UNC\\"))
+    {
+        format!("\\\\{}", &unified[8..])
+    } else if let Some(stripped) = unified.strip_prefix("\\\\?\\") {
+        stripped.to_string()
+    } else {
+        unified
+    };
+
+    let bytes = body.as_bytes();
+    let is_valid_drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\');
+    let is_valid_unc = body.strip_prefix("\\\\").is_some_and(|rest| {
+        let mut parts = rest.split('\\');
+        parts
+            .next()
+            .is_some_and(|srv| !srv.is_empty() && srv != "." && srv != ".." && !srv.contains('?'))
+    });
+
+    if !is_valid_drive && !is_valid_unc {
+        return Err(CommandBuildError {
+            message: format!(
+                "{label}には絶対パス（例: C:\\Folder または \\\\Server\\Share）を指定してください（相対パス・ドライブ相対パスは不可）。"
+            ),
+            is_extra_args_error: false,
+        });
+    }
+    Ok(())
+}
+
 /// プロファイルとドライラン設定から安全な `CommandSpec` を構築する。
 pub fn build_command_spec(
     profile: &BackupProfile,
     dry_run: bool,
 ) -> Result<CommandSpec, CommandBuildError> {
+    validate_path_input(&profile.source, "コピー元パス")?;
+    validate_path_input(&profile.destination, "コピー先パス")?;
+
+    let xd_items =
+        parse_xd_items_strict(&profile.exclude_dirs).map_err(|msg| CommandBuildError {
+            message: msg,
+            is_extra_args_error: false,
+        })?;
+    let xf_items =
+        parse_xf_items_strict(&profile.exclude_files).map_err(|msg| CommandBuildError {
+            message: msg,
+            is_extra_args_error: false,
+        })?;
+
     let src = normalize_robocopy_path(&profile.source);
     let dst = normalize_robocopy_path(&profile.destination);
 
@@ -297,6 +670,15 @@ pub fn build_command_spec(
             message: msg,
             is_extra_args_error: true,
         })?;
+
+    for tok in &custom_tokens {
+        if extract_switch_key(tok).is_none() {
+            return Err(CommandBuildError {
+                message: format!("追加引数にスイッチ以外（位置引数）は指定できません: {tok}"),
+                is_extra_args_error: true,
+            });
+        }
+    }
 
     let mut custom_has_copy = false;
     let mut custom_has_mirror_or_purge = false;
@@ -358,6 +740,14 @@ pub fn build_command_spec(
                 "JOB" | "SAVE" => {
                     return Err(CommandBuildError {
                         message: format!("/{key} は本ツールの引数検証対象外のため指定できません。"),
+                        is_extra_args_error: true,
+                    });
+                }
+                "NOSD" | "NODD" | "IF" | "?" | "TEE" | "CREATE" => {
+                    return Err(CommandBuildError {
+                        message: format!(
+                            "/{key} は構文・実行結果・出力整合性を損なうため禁止されています。"
+                        ),
                         is_extra_args_error: true,
                     });
                 }
@@ -424,14 +814,12 @@ pub fn build_command_spec(
     }
 
     // 除外フォルダ /XD
-    let xd_items = parse_xd_items(&profile.exclude_dirs);
     if !xd_items.is_empty() {
         args.push("/XD".to_string());
         args.extend(xd_items);
     }
 
     // 除外ファイル /XF
-    let xf_items = parse_xf_items(&profile.exclude_files);
     if !xf_items.is_empty() {
         args.push("/XF".to_string());
         args.extend(xf_items);
@@ -506,6 +894,20 @@ pub fn build_command_spec(
     })
 }
 
+fn sanitize_bat_comment(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\0' => cleaned.push(' '),
+            c if c.is_control() => cleaned.push(' '),
+            '^' | '&' | '|' | '<' | '>' => cleaned.push('_'),
+            '%' => cleaned.push_str("%%"),
+            c => cleaned.push(c),
+        }
+    }
+    cleaned.trim_end().to_string()
+}
+
 /// 単一または複数ジョブから UTF-8 (`chcp 65001`) + CRLF の `.bat` スクリプトを生成する。
 pub fn build_bat_script(
     jobs: &[(&str, &BackupProfile)],
@@ -523,7 +925,7 @@ pub fn build_bat_script(
     let mut out = String::new();
     out.push_str("@echo off\r\n");
     out.push_str("chcp 65001 > nul\r\n");
-    out.push_str("setlocal\r\n");
+    out.push_str("setlocal DisableDelayedExpansion\r\n");
     out.push_str("set \"ROBOCOPY_EXE=%SystemRoot%\\System32\\robocopy.exe\"\r\n");
     out.push_str("set \"MAX_EXIT=0\"\r\n\r\n");
 
@@ -538,7 +940,16 @@ pub fn build_bat_script(
             });
         }
         let spec = build_command_spec(profile, dry_run)?;
-        let safe_comment_name = job_name.replace(['\r', '\n', '\0'], " ");
+        if spec.normalized_source.is_empty() || spec.normalized_dest.is_empty() {
+            return Err(CommandBuildError {
+                message: format!(
+                    "ジョブ「{}」のコピー元またはコピー先が未指定です。",
+                    job_name
+                ),
+                is_extra_args_error: false,
+            });
+        }
+        let safe_comment_name = sanitize_bat_comment(job_name);
         let _ = writeln!(out, "rem --- Job {}: {} ---\r", idx + 1, safe_comment_name);
         out.push_str("\"%ROBOCOPY_EXE%\"");
         for arg in &spec.args {
@@ -730,5 +1141,146 @@ mod tests {
         );
         assert_eq!(suggest_job_name(r"\\NAS\Share\Photos", r"", 2), "Photos");
         assert_eq!(suggest_job_name("", "", 5), "ジョブ 5");
+    }
+
+    #[test]
+    fn rejects_control_chars_unmatched_quotes_empty_quoted_paths_and_positional_extra_args() {
+        let mut p = BackupProfile {
+            source: "C:\\Src\0bad".into(),
+            destination: "D:\\Dst".into(),
+            ..Default::default()
+        };
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.source = "C:\\Src\nline".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.source = "\"C:\\Unclosed".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.source = "\"\"".into();
+        assert!(build_bat_script(&[("空クォート", &p)], false, false, true).is_err());
+
+        p.source = "C:\\Src".into();
+        p.extra_args = "unexpected_positional.txt /XO".into();
+        let err = build_command_spec(&p, false).expect_err("positional extra arg must fail");
+        assert!(err.is_extra_args_error);
+
+        p.extra_args.clear();
+        let bat = build_bat_script(&[("Job %TEMP% 1", &p)], false, false, true).unwrap();
+        assert!(bat.contains("rem --- Job 1: Job %%TEMP%% 1 ---"));
+        assert_eq!(quote_for_display(r"C:\My Dir\"), r#""C:\My Dir\\""#);
+    }
+
+    #[test]
+    fn phase1_rejects_xd_xf_switch_injection_and_malformed_quotes() {
+        let mut p = BackupProfile {
+            source: "C:\\Src".into(),
+            destination: "D:\\Dst".into(),
+            exclude_dirs: ".git; /MIR".into(),
+            ..Default::default()
+        };
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.exclude_dirs = ".git; -MIR".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.exclude_dirs = "\"unclosed".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.exclude_dirs = "foo\"bar".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.exclude_dirs = "a\nb\0c".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.exclude_dirs.clear();
+        p.exclude_files = "*.tmp -REG".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.exclude_files = "*.tmp /MIR".into();
+        assert!(build_command_spec(&p, false).is_err());
+
+        p.exclude_files = "\"unclosed".into();
+        assert!(build_command_spec(&p, false).is_err());
+    }
+
+    #[test]
+    fn phase1_rejects_device_namespaces_relative_paths_and_extra_forbidden_switches() {
+        for bad_path in [
+            r"\\.\C:\Windows",
+            r"\??\C:\Windows",
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\Windows",
+            r"\Device\HarddiskVolume1\Windows",
+            r"C:Windows",
+            r"..\Windows",
+            r".\sub",
+            r"\Windows",
+        ] {
+            let p = BackupProfile {
+                source: bad_path.into(),
+                destination: r"D:\Dst".into(),
+                ..Default::default()
+            };
+            assert!(
+                build_command_spec(&p, false).is_err(),
+                "must reject source path: {bad_path}"
+            );
+        }
+
+        for sw in ["/NOSD", "/NODD", "/IF", "/?", "/TEE", "/CREATE"] {
+            let p = BackupProfile {
+                source: r"C:\Src".into(),
+                destination: r"D:\Dst".into(),
+                extra_args: sw.into(),
+                ..Default::default()
+            };
+            assert!(
+                build_command_spec(&p, false).is_err(),
+                "must reject switch: {sw}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase1_bat_disables_delayed_expansion_sanitizes_caret_and_handles_exclamation_path() {
+        let p = BackupProfile {
+            name: "test".into(),
+            source: r"C:\Src!Prod".into(),
+            destination: r"D:\Dst!Bak".into(),
+            ..Default::default()
+        };
+        let bat = build_bat_script(&[("JobTrail^", &p)], false, false, true).unwrap();
+        assert!(bat.contains("setlocal DisableDelayedExpansion\r\n"));
+        assert!(bat.contains("rem --- Job 1: JobTrail_ ---\r\n"));
+        assert!(!bat.contains("JobTrail^\r\n"));
+        assert!(bat.contains("\"C:\\Src!Prod\""));
+        assert!(bat.contains("\"D:\\Dst!Bak\""));
+    }
+
+    #[test]
+    fn phase4_append_exclusion_token_quotes_spaces_and_semicolons_safely() {
+        let xf1 = append_exclusion_token("*.tmp", "my doc.txt", false);
+        assert_eq!(xf1, "*.tmp;\"my doc.txt\"");
+        let xf2 = append_exclusion_token(&xf1, "a;b.log", false);
+        assert_eq!(xf2, "*.tmp;\"my doc.txt\";\"a;b.log\"");
+        assert_eq!(
+            parse_xf_items_strict(&xf2).unwrap(),
+            vec!["*.tmp", "my doc.txt", "a;b.log"]
+        );
+
+        let xd1 = append_exclusion_token(".git", r"C:\Work\semi;dir\", true);
+        assert_eq!(xd1, ".git;\"C:\\Work\\semi;dir\"");
+        assert_eq!(
+            parse_xd_items_strict(&xd1).unwrap(),
+            vec![".git", r"C:\Work\semi;dir"]
+        );
+    }
+
+    #[test]
+    fn phase5_device_namespace_handles_multibyte_utf8_without_panic() {
+        assert!(is_disallowed_device_namespace(r"\\?\日本語テスト"));
+        assert!(is_disallowed_device_namespace(r"\\?\あいう"));
+        assert!(!is_disallowed_device_namespace(r"\\?\UNC\Server\Share"));
     }
 }

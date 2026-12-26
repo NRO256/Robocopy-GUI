@@ -330,6 +330,9 @@ unsafe extern "system" fn shutdown_td_callback(
     _lparam: LPARAM,
     lp_ref_data: isize,
 ) -> HRESULT {
+    if lp_ref_data == 0 {
+        return 0;
+    }
     catch_unwind(AssertUnwindSafe(|| {
         let ctx = unsafe { &mut *(lp_ref_data as *mut ShutdownCountdownCtx) };
         match msg {
@@ -496,9 +499,10 @@ unsafe extern "system" fn prompt_wnd_proc(
         match msg {
             WM_COMMAND => {
                 let id = wparam & 0xFFFF;
+                let code = ((wparam >> 16) & 0xFFFF) as WORD;
                 let state_ptr =
                     unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const PromptDialogState;
-                if !state_ptr.is_null() {
+                if !state_ptr.is_null() && code == BN_CLICKED {
                     let state = unsafe { &*state_ptr };
                     if id == IDOK as usize {
                         let txt = get_window_text(state.edit_hwnd);
@@ -538,6 +542,12 @@ unsafe extern "system" fn prompt_wnd_proc(
     .unwrap_or(0)
 }
 
+fn clamp_dialog_origin_to_work_area(x: i32, y: i32, w: i32, h: i32, work: RECT) -> (i32, i32) {
+    let max_x = (work.right - w).max(work.left);
+    let max_y = (work.bottom - h).max(work.top);
+    (x.clamp(work.left, max_x), y.clamp(work.top, max_y))
+}
+
 /// プリセット新規保存用のモーダルテキスト入力ダイアログ。
 pub fn prompt_preset_name(parent: HWND, initial: &str) -> Option<String> {
     let h_inst = unsafe { GetModuleHandleW(null_mut()) };
@@ -561,8 +571,15 @@ pub fn prompt_preset_name(parent: HWND, initial: &str) -> Option<String> {
 
     let mut parent_rect = RECT::default();
     unsafe { GetWindowRect(parent, &raw mut parent_rect) };
-    let x = parent_rect.left + ((parent_rect.right - parent_rect.left - w) / 2);
-    let y = parent_rect.top + ((parent_rect.bottom - parent_rect.top - h) / 2);
+    let mut x = parent_rect.left + ((parent_rect.right - parent_rect.left - w) / 2);
+    let mut y = parent_rect.top + ((parent_rect.bottom - parent_rect.top - h) / 2);
+    let hmon = unsafe { MonitorFromWindow(parent, MONITOR_DEFAULTTONEAREST) };
+    if hmon != 0 {
+        let mut mi = MONITORINFO::default();
+        if unsafe { GetMonitorInfoW(hmon, &raw mut mi) } != 0 {
+            (x, y) = clamp_dialog_origin_to_work_area(x, y, w, h, mi.rcWork);
+        }
+    }
 
     let title_w = to_wide("プリセットの新規保存");
     let dlg = unsafe {
@@ -671,6 +688,7 @@ pub fn prompt_preset_name(parent: HWND, initial: &str) -> Option<String> {
         done: Cell::new(false),
     };
     unsafe {
+        SendMessageW(edit, EM_SETLIMITTEXT, 128, 0);
         SetWindowLongPtrW(dlg, GWLP_USERDATA, (&raw const state) as isize);
         EnableWindow(parent, FALSE);
         ShowWindow(dlg, SW_SHOW);
@@ -690,6 +708,20 @@ pub fn prompt_preset_name(parent: HWND, initial: &str) -> Option<String> {
         if gm < 0 {
             break;
         }
+        if msg.message == WM_KEYDOWN
+            && msg.wParam == b'A' as WPARAM
+            && unsafe { GetKeyState(VK_CONTROL) } < 0
+            && unsafe { GetKeyState(VK_MENU) } >= 0
+            && unsafe { GetFocus() } == edit
+        {
+            unsafe {
+                SendMessageW(edit, EM_SETSEL, 0, -1);
+            }
+            continue;
+        }
+        if msg.message == WM_CHAR && msg.wParam == 0x01 && msg.hwnd == edit {
+            continue;
+        }
         if unsafe { IsDialogMessageW(dlg, &raw const msg) } == 0 {
             unsafe {
                 TranslateMessage(&raw const msg);
@@ -705,4 +737,31 @@ pub fn prompt_preset_name(parent: HWND, initial: &str) -> Option<String> {
         SetForegroundWindow(parent);
     }
     state.result.into_inner()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_dialog_origin_keeps_modal_inside_monitor_work_area() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(
+            clamp_dialog_origin_to_work_area(-50, -20, 400, 155, work),
+            (0, 0)
+        );
+        assert_eq!(
+            clamp_dialog_origin_to_work_area(1700, 950, 400, 155, work),
+            (1520, 885)
+        );
+        assert_eq!(
+            clamp_dialog_origin_to_work_area(500, 400, 400, 155, work),
+            (500, 400)
+        );
+    }
 }

@@ -2,8 +2,11 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 
+use crate::domain::command::is_disallowed_device_namespace;
 use crate::domain::validator::{PathInspector, is_root_or_known_critical, normalize_for_compare};
 
+use super::runner::quote_windows_arg;
+use super::storage::reject_if_elevated_reparse;
 use super::win32_ffi::*;
 
 /// Win32 API を用いた実体パス解決・アクセス判定・UAC昇格・シャットダウン制御。
@@ -85,6 +88,58 @@ impl Win32PathInspector {
         };
         res == CSTR_EQUAL
     }
+
+    fn lexical_normalize_path(norm: &str) -> String {
+        let bytes = norm.as_bytes();
+        // ドライブ指定パス: "C:\..." or "C:"
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            let drive = &norm[..2];
+            let rest = norm[2..].trim_start_matches('\\');
+            let mut stack: Vec<&str> = Vec::new();
+            for seg in rest.split('\\') {
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    stack.pop();
+                } else {
+                    stack.push(seg);
+                }
+            }
+            if stack.is_empty() {
+                return format!("{drive}\\");
+            }
+            return format!("{drive}\\{}", stack.join("\\"));
+        }
+
+        // UNCパス: "\\server\share\..."
+        if let Some(unc) = norm.strip_prefix("\\\\") {
+            let mut parts = unc.split('\\').filter(|s| !s.is_empty());
+            let Some(server) = parts.next() else {
+                return norm.to_string();
+            };
+            let Some(share) = parts.next() else {
+                return format!("\\\\{server}");
+            };
+            let mut stack: Vec<&str> = Vec::new();
+            for seg in parts {
+                if seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    stack.pop();
+                } else {
+                    stack.push(seg);
+                }
+            }
+            if stack.is_empty() {
+                return format!("\\\\{server}\\{share}");
+            }
+            return format!("\\\\{server}\\{share}\\{}", stack.join("\\"));
+        }
+
+        norm.to_string()
+    }
 }
 
 impl PathInspector for Win32PathInspector {
@@ -99,7 +154,10 @@ impl PathInspector for Win32PathInspector {
     }
 
     fn resolve_canonical_path(&self, path: &str) -> Result<String, String> {
-        let cleaned = normalize_for_compare(path);
+        if is_disallowed_device_namespace(path) {
+            return Err(format!("許可されていないデバイス名前空間パスです: {path}"));
+        }
+        let cleaned = Self::lexical_normalize_path(&normalize_for_compare(path));
         if cleaned.is_empty() {
             return Ok(String::new());
         }
@@ -110,11 +168,15 @@ impl PathInspector for Win32PathInspector {
         let mut resolved_base: Option<String> = None;
 
         loop {
-            if current.exists()
-                && let Some(final_p) = Self::get_final_path_win32(&current)
-            {
-                resolved_base = Some(final_p);
-                break;
+            if std::fs::symlink_metadata(&current).is_ok() {
+                if let Some(final_p) = Self::get_final_path_win32(&current) {
+                    resolved_base = Some(final_p);
+                    break;
+                }
+                return Err(format!(
+                    "パスの実体解決に失敗しました（アクセス拒否または無効なリンクの可能性）: {}",
+                    current.display()
+                ));
             }
             let Some(file_name) = current.file_name() else {
                 break;
@@ -125,18 +187,19 @@ impl PathInspector for Win32PathInspector {
             }
         }
 
-        let base_candidate = resolved_base.unwrap_or(cleaned);
-        let mut base = Self::expand_mapped_drive_if_needed(&base_candidate);
-        if tail_parts.is_empty() {
-            return Ok(normalize_for_compare(&base));
-        }
-
-        for part in tail_parts.into_iter().rev() {
-            if !base.ends_with('\\') {
-                base.push('\\');
+        let base = match resolved_base {
+            Some(resolved) => {
+                let mut b = Self::expand_mapped_drive_if_needed(&resolved);
+                for part in tail_parts.into_iter().rev() {
+                    if !b.ends_with('\\') {
+                        b.push('\\');
+                    }
+                    b.push_str(&part);
+                }
+                b
             }
-            base.push_str(&part);
-        }
+            None => Self::expand_mapped_drive_if_needed(&cleaned),
+        };
         Ok(normalize_for_compare(&base))
     }
 
@@ -209,14 +272,32 @@ pub fn is_reparse_point(path: &Path) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
 }
 
+/// マップドドライブ確認用にパス文字列から先頭ドライブ文字（`Z:` 形式）を抽出する。
+pub fn extract_drive_prefix_for_mapped_check(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim()
+        .replace('/', "\\");
+    if inner.is_empty() || is_disallowed_device_namespace(&inner) {
+        return None;
+    }
+    let norm = normalize_for_compare(&inner);
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(norm[..2].to_ascii_uppercase())
+    } else {
+        None
+    }
+}
+
 /// 指定パス群に含まれるネットワークマップドドライブ（例: `Z:` -> `\\NAS\Share`）を検出する。
 pub fn detect_mapped_drives(paths: &[&str]) -> Vec<(String, String)> {
     let mut found = Vec::new();
     for p in paths {
-        let t = p.trim();
-        let bytes = t.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            let drive = t[..2].to_ascii_uppercase();
+        if let Some(drive) = extract_drive_prefix_for_mapped_check(p) {
             if found.iter().any(|(d, _)| d == &drive) {
                 continue;
             }
@@ -228,16 +309,24 @@ pub fn detect_mapped_drives(paths: &[&str]) -> Vec<(String, String)> {
     found
 }
 
+/// UAC「管理者として再起動」用のコマンドラインパラメータを安全に組み立てる。
+pub fn format_restart_as_admin_params(handoff_path: Option<&Path>) -> String {
+    match handoff_path {
+        Some(p) => format!(
+            "--restarted --handoff {}",
+            quote_windows_arg(&p.to_string_lossy())
+        ),
+        None => "--restarted".to_string(),
+    }
+}
+
 /// UAC「管理者として再起動」を実行する。
 pub fn restart_as_admin(hwnd: HWND, handoff_path: Option<&Path>) -> Result<(), String> {
     let exe_path = get_self_exe_path()?;
     let exe_str = exe_path.to_string_lossy().to_string();
     let exe_w = to_wide(&exe_str);
     let verb_w = to_wide("runas");
-    let params_str = match handoff_path {
-        Some(p) => format!("--restarted --handoff \"{}\"", p.to_string_lossy()),
-        None => "--restarted".to_string(),
-    };
+    let params_str = format_restart_as_admin_params(handoff_path);
     let params_w = Some(to_wide(&params_str));
     let work_dir_w = exe_path.parent().map(|d| to_wide(&d.to_string_lossy()));
 
@@ -404,13 +493,82 @@ pub fn describe_paths_status(source: &str, destination: &str) -> (String, bool) 
     (format!("{src_msg} | {dst_msg}"), src_warn || dst_warn)
 }
 
-/// 指定パス（未存在時は存在する最深親ディレクトリ）をエクスプローラーで開く。
-pub fn open_folder_or_parent_in_explorer(hwnd: HWND, raw_path: &str) -> Result<(), String> {
+/// 指定パスが UNC ネットワークパス（`\\server\share` 等）か判定する。
+pub fn is_unc_path(raw_path: &str) -> bool {
+    let trimmed = raw_path.trim();
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim()
+        .replace('/', "\\");
+    if inner.is_empty() || is_disallowed_device_namespace(&inner) {
+        return false;
+    }
+    let norm = normalize_for_compare(&inner);
+    norm.starts_with("\\\\")
+}
+
+/// パス要素にエクスプローラー特殊シェル拡張（`name.{CLSID}`）が含まれるか判定する。
+pub fn has_clsid_shell_extension(path: &Path) -> bool {
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        if let Some(pos) = s.find(".{")
+            && s[pos + 2..].contains('}')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn get_windows_dir() -> Result<PathBuf, String> {
+    let mut buf = [0u16; 4096];
+    let len = unsafe { GetWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as UINT) };
+    if len == 0 || (len as usize) >= buf.len() {
+        return Err("Windowsディレクトリの取得に失敗しました。".to_string());
+    }
+    Ok(PathBuf::from(String::from_utf16_lossy(
+        &buf[..len as usize],
+    )))
+}
+
+/// エクスプローラーで開く対象ディレクトリを検証・正規化し、実在するディレクトリパスを返す。
+pub fn validate_explorer_target_dir(raw_path: &str) -> Result<PathBuf, String> {
+    if raw_path.chars().any(char::is_control) {
+        return Err("パスに制御文字が含まれているため開けません。".to_string());
+    }
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("パスが入力されていません。".to_string());
     }
-    let norm = normalize_for_compare(trimmed);
+    let inner = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    if inner.is_empty() || inner.contains('"') {
+        return Err("不正なパス形式のため開けません。".to_string());
+    }
+    if is_disallowed_device_namespace(inner) {
+        return Err("デバイス名前空間パスはエクスプローラーで開けません。".to_string());
+    }
+
+    let norm = normalize_for_compare(inner);
+    let b = norm.as_bytes();
+    let is_abs_drive = b.len() >= 3 && b[0].is_ascii_alphabetic() && &b[1..3] == b":\\";
+    let is_abs_unc = norm.strip_prefix("\\\\").is_some_and(|rest| {
+        rest.split('\\')
+            .next()
+            .is_some_and(|srv| !srv.is_empty() && srv != "." && srv != ".." && !srv.contains('?'))
+    });
+    if !is_abs_drive && !is_abs_unc {
+        return Err(format!("絶対パス以外の指定は開けません: {norm}"));
+    }
+    if has_clsid_shell_extension(Path::new(&norm)) {
+        return Err("特殊なシェルCLSID拡張を含むパスは開けません。".to_string());
+    }
+
     let mut cur = PathBuf::from(&norm);
     while !cur.exists() {
         if !cur.pop() {
@@ -425,24 +583,38 @@ pub fn open_folder_or_parent_in_explorer(hwnd: HWND, raw_path: &str) -> Result<(
             .ok_or_else(|| format!("親フォルダが見つかりません: {norm}"))?
     };
 
-    let op_w = to_wide("open");
-    let path_w = to_wide(&target.to_string_lossy());
-    let res = unsafe {
-        ShellExecuteW(
-            hwnd,
-            op_w.as_ptr(),
-            path_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOW,
-        )
-    };
-    if res <= 32 {
+    let resolved = Win32PathInspector::get_final_path_win32(&target)
+        .ok_or_else(|| format!("フォルダの実体解決に失敗しました: {}", target.display()))?;
+    let resolved_path = PathBuf::from(&resolved);
+    if !resolved_path.is_dir() {
+        return Err(format!("開く対象がフォルダではありません: {resolved}"));
+    }
+    if has_clsid_shell_extension(&resolved_path) {
+        return Err("特殊なシェルCLSID拡張を含むパスは開けません。".to_string());
+    }
+    reject_if_elevated_reparse(&resolved_path, "フォルダ")?;
+    Ok(resolved_path)
+}
+
+/// 指定パス（未存在時は存在する最深親ディレクトリ）を `%SystemRoot%\explorer.exe` 絶対パス経由で安全に開く。
+pub fn open_folder_or_parent_in_explorer(_hwnd: HWND, raw_path: &str) -> Result<(), String> {
+    let target = validate_explorer_target_dir(raw_path)?;
+    let explorer_exe = get_windows_dir()?.join("explorer.exe");
+    if !explorer_exe.is_file() {
         return Err(format!(
-            "エクスプローラーでフォルダを開けませんでした: {}",
-            target.display()
+            "explorer.exe が見つかりません: {}",
+            explorer_exe.display()
         ));
     }
+    std::process::Command::new(&explorer_exe)
+        .arg(&target)
+        .spawn()
+        .map_err(|e| {
+            format!(
+                "エクスプローラーでフォルダを開けませんでした ({}): {e}",
+                target.display()
+            )
+        })?;
     Ok(())
 }
 
@@ -501,5 +673,79 @@ mod tests {
 
         let msg_no_detail = format_shutdown_failure(Some(5), b"", b"");
         assert!(msg_no_detail.contains("5"));
+    }
+
+    #[test]
+    fn format_restart_as_admin_params_quotes_spaces_quotes_and_trailing_slashes() {
+        assert_eq!(format_restart_as_admin_params(None), "--restarted");
+        let p = Path::new(r#"C:\Temp Dir\sub\"name\"#);
+        let params = format_restart_as_admin_params(Some(p));
+        assert_eq!(
+            params,
+            r#"--restarted --handoff "C:\Temp Dir\sub\\\"name\\""#
+        );
+    }
+
+    #[test]
+    fn resolve_canonical_path_collapses_dotdot_in_missing_tail() {
+        let inspector = Win32PathInspector;
+        let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+        let traversal = format!(
+            "{}\\Temp\\NonExistentDir_12345\\..\\..\\System32",
+            sys_root.trim_end_matches('\\')
+        );
+        let resolved = inspector.resolve_canonical_path(&traversal).unwrap();
+        assert!(
+            inspector.is_critical_system_dir(&resolved),
+            "traversal path {resolved} must be detected as critical system dir"
+        );
+    }
+
+    #[test]
+    fn phase2_validate_explorer_target_dir_rejects_clsid_device_and_relative_paths() {
+        assert!(is_unc_path(r"\\Server\Share\Folder"));
+        assert!(!is_unc_path(r"\\.\C:\Windows"));
+        assert!(!is_unc_path(r"C:\Work"));
+
+        assert!(
+            validate_explorer_target_dir(r"C:\Temp\foo.{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+                .is_err()
+        );
+        assert!(validate_explorer_target_dir(r"\\.\C:\Windows").is_err());
+        assert!(validate_explorer_target_dir(r"C:Windows").is_err());
+        assert!(validate_explorer_target_dir(r"..\Windows").is_err());
+
+        let temp = std::env::temp_dir();
+        let resolved = validate_explorer_target_dir(&temp.to_string_lossy()).unwrap();
+        assert!(resolved.is_dir());
+    }
+
+    #[test]
+    fn phase4_extract_drive_prefix_handles_quotes_long_prefix_and_unc() {
+        assert_eq!(
+            extract_drive_prefix_for_mapped_check(r#" "z:\Share\Sub" "#),
+            Some("Z:".to_string())
+        );
+        assert_eq!(
+            extract_drive_prefix_for_mapped_check(r"\\?\y:\Data"),
+            Some("Y:".to_string())
+        );
+        assert_eq!(
+            extract_drive_prefix_for_mapped_check(r"\\NAS\Share\Data"),
+            None
+        );
+        assert_eq!(extract_drive_prefix_for_mapped_check(r"\\.\Z:\Data"), None);
+    }
+
+    #[test]
+    fn phase5_resolve_canonical_path_does_not_duplicate_missing_drive_tail() {
+        let inspector = Win32PathInspector;
+        let resolved = inspector
+            .resolve_canonical_path(r"Q:\NonExistentRoot_Test\SubDir")
+            .unwrap();
+        assert!(
+            resolved.eq_ignore_ascii_case(r"Q:\NonExistentRoot_Test\SubDir"),
+            "unexpected duplicated path: {resolved}"
+        );
     }
 }

@@ -26,13 +26,18 @@ pub type HDC = isize;
 pub type HANDLE = isize;
 pub type HGLOBAL = isize;
 pub type HDROP = isize;
+pub type HMONITOR = isize;
 pub type COLORREF = u32;
+
+pub const MONITOR_DEFAULTTONEAREST: DWORD = 2;
 
 pub const FALSE: BOOL = 0;
 pub const TRUE: BOOL = 1;
 pub const INVALID_HANDLE_VALUE: HANDLE = -1;
 pub const ERROR_ALREADY_EXISTS: DWORD = 183;
 pub const WAIT_OBJECT_0: DWORD = 0;
+pub const WAIT_TIMEOUT: DWORD = 0x0000_0102;
+pub const WAIT_FAILED: DWORD = 0xFFFF_FFFF;
 
 pub const CP_ACP: UINT = 0;
 
@@ -82,6 +87,7 @@ pub const ES_AUTOVSCROLL: DWORD = 0x0040;
 pub const ES_AUTOHSCROLL: DWORD = 0x0080;
 pub const ES_READONLY: DWORD = 0x0800;
 pub const ES_NUMBER: DWORD = 0x2000;
+pub const EN_KILLFOCUS: WORD = 0x0200;
 pub const EN_CHANGE: WORD = 0x0300;
 pub const EM_GETSEL: UINT = 0x00B0;
 pub const EM_SETSEL: UINT = 0x00B1;
@@ -146,13 +152,17 @@ pub const LVN_KEYDOWN: u32 = (-155_i32) as u32;
 pub const WM_CREATE: UINT = 0x0001;
 pub const WM_DESTROY: UINT = 0x0002;
 pub const WM_SIZE: UINT = 0x0005;
+pub const WM_PAINT: UINT = 0x000F;
 pub const WM_CLOSE: UINT = 0x0010;
+pub const WM_SYSCOLORCHANGE: UINT = 0x0015;
+pub const WM_SETTINGCHANGE: UINT = 0x001A;
 pub const WM_SETFONT: UINT = 0x0030;
 pub const WM_SETICON: UINT = 0x0080;
 pub const WM_GETMINMAXINFO: UINT = 0x0024;
 pub const WM_NOTIFY: UINT = 0x004E;
 pub const WM_CONTEXTMENU: UINT = 0x007B;
 pub const WM_KEYDOWN: UINT = 0x0100;
+pub const WM_CHAR: UINT = 0x0102;
 pub const WM_COMMAND: UINT = 0x0111;
 pub const WM_TIMER: UINT = 0x0113;
 pub const WM_CTLCOLOREDIT: UINT = 0x0133;
@@ -160,12 +170,14 @@ pub const WM_CTLCOLORBTN: UINT = 0x0135;
 pub const WM_CTLCOLORSTATIC: UINT = 0x0138;
 pub const WM_DROPFILES: UINT = 0x0233;
 pub const WM_DPICHANGED: UINT = 0x02E0;
+pub const WM_THEMECHANGED: UINT = 0x031A;
 pub const WM_APP: UINT = 0x8000;
 
 pub const ICON_SMALL: WPARAM = 0;
 pub const ICON_BIG: WPARAM = 1;
 
 pub const VK_TAB: WPARAM = 0x09;
+pub const VK_ESCAPE: WPARAM = 0x1B;
 pub const VK_SHIFT: INT = 0x10;
 pub const VK_CONTROL: INT = 0x11;
 pub const VK_MENU: INT = 0x12;
@@ -182,15 +194,19 @@ pub const SWP_NOSIZE: UINT = 0x0001;
 pub const SWP_NOMOVE: UINT = 0x0002;
 pub const SWP_NOZORDER: UINT = 0x0004;
 pub const SWP_NOACTIVATE: UINT = 0x0010;
+pub const GWL_STYLE: INT = -16;
 pub const GWLP_USERDATA: INT = -21;
 pub const COLOR_WINDOW: INT = 5;
 pub const COLOR_BTNFACE: INT = 15;
 pub const COLOR_WINDOWTEXT: INT = 8;
+pub const COLOR_HOTLIGHT: INT = 26;
 pub const TRANSPARENT: INT = 1;
 pub const OPAQUE: INT = 2;
 pub const IDI_APPLICATION: usize = 32512;
 pub const IDC_ARROW: usize = 32512;
 pub const SPI_GETNONCLIENTMETRICS: UINT = 0x0029;
+pub const SPI_GETHIGHCONTRAST: UINT = 0x0042;
+pub const HCF_HIGHCONTRASTON: DWORD = 0x0000_0001;
 pub const LF_FACESIZE: usize = 32;
 pub const FW_NORMAL: INT = 400;
 pub const FW_BOLD: INT = 700;
@@ -280,25 +296,37 @@ pub const ES_SYSTEM_REQUIRED: DWORD = 0x0000_0001;
 pub const ES_CONTINUOUS: DWORD = 0x8000_0000;
 
 // File / Process / JobObject / Token / Shell / Dialogs
+pub const GENERIC_READ: DWORD = 0x8000_0000;
+pub const GENERIC_WRITE: DWORD = 0x4000_0000;
+pub const DELETE: DWORD = 0x0001_0000;
 pub const FILE_READ_ATTRIBUTES: DWORD = 0x0080;
 pub const FILE_SHARE_READ: DWORD = 0x0000_0001;
 pub const FILE_SHARE_WRITE: DWORD = 0x0000_0002;
 pub const FILE_SHARE_DELETE: DWORD = 0x0000_0004;
 pub const OPEN_EXISTING: DWORD = 3;
+pub const OPEN_ALWAYS: DWORD = 4;
+pub const FILE_FLAG_OPEN_REPARSE_POINT: DWORD = 0x0020_0000;
 pub const FILE_FLAG_BACKUP_SEMANTICS: DWORD = 0x0200_0000;
+pub const FILE_ATTRIBUTE_DIRECTORY: DWORD = 0x0000_0010;
 pub const FILE_ATTRIBUTE_REPARSE_POINT: DWORD = 0x0000_0400;
 pub const INVALID_FILE_ATTRIBUTES: DWORD = 0xFFFF_FFFF;
+pub const FileDispositionInfo: INT = 4;
 pub const MOVEFILE_REPLACE_EXISTING: DWORD = 0x0000_0001;
 pub const MOVEFILE_WRITE_THROUGH: DWORD = 0x0000_0008;
 
 pub const CREATE_SUSPENDED: DWORD = 0x0000_0004;
 pub const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+pub const EXTENDED_STARTUPINFO_PRESENT: DWORD = 0x0008_0000;
+pub const PROC_THREAD_ATTRIBUTE_HANDLE_LIST: usize = 0x0002_0002;
 pub const STARTF_USESTDHANDLES: DWORD = 0x0000_0100;
 pub const HANDLE_FLAG_INHERIT: DWORD = 0x0000_0001;
 pub const JobObjectExtendedLimitInformation: INT = 9;
 pub const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
 pub const TOKEN_QUERY: DWORD = 0x0008;
+pub const TokenUser: INT = 1;
 pub const TokenElevation: INT = 20;
+pub const SDDL_REVISION_1: DWORD = 1;
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: DWORD = 0x0000_0002;
 pub const CSTR_EQUAL: INT = 2;
 
 // OpenFileName / BrowseForFolder
@@ -426,6 +454,23 @@ pub struct LOGFONTW {
 impl Default for LOGFONTW {
     fn default() -> Self {
         unsafe { std::mem::zeroed() }
+    }
+}
+
+#[repr(C)]
+pub struct HIGHCONTRASTW {
+    pub cbSize: UINT,
+    pub dwFlags: DWORD,
+    pub lpszDefaultScheme: *mut u16,
+}
+
+impl Default for HIGHCONTRASTW {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as UINT,
+            dwFlags: 0,
+            lpszDefaultScheme: std::ptr::null_mut(),
+        }
     }
 }
 
@@ -704,6 +749,25 @@ impl Default for STARTUPINFOW {
 }
 
 #[repr(C)]
+pub struct STARTUPINFOEXW {
+    pub StartupInfo: STARTUPINFOW,
+    pub lpAttributeList: *mut c_void,
+}
+
+impl Default for STARTUPINFOEXW {
+    fn default() -> Self {
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<Self>() as DWORD,
+            ..Default::default()
+        };
+        Self {
+            StartupInfo: si,
+            lpAttributeList: std::ptr::null_mut(),
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Default)]
 pub struct PROCESS_INFORMATION {
     pub hProcess: HANDLE,
@@ -767,6 +831,45 @@ pub struct TOKEN_ELEVATION {
     pub TokenIsElevated: DWORD,
 }
 
+#[repr(C)]
+pub struct SID_AND_ATTRIBUTES {
+    pub Sid: *mut c_void,
+    pub Attributes: DWORD,
+}
+
+#[repr(C)]
+pub struct TOKEN_USER {
+    pub User: SID_AND_ATTRIBUTES,
+}
+
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+pub struct FILETIME {
+    pub dwLowDateTime: DWORD,
+    pub dwHighDateTime: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct BY_HANDLE_FILE_INFORMATION {
+    pub dwFileAttributes: DWORD,
+    pub ftCreationTime: FILETIME,
+    pub ftLastAccessTime: FILETIME,
+    pub ftLastWriteTime: FILETIME,
+    pub dwVolumeSerialNumber: DWORD,
+    pub nFileSizeHigh: DWORD,
+    pub nFileSizeLow: DWORD,
+    pub nNumberOfLinks: DWORD,
+    pub nFileIndexHigh: DWORD,
+    pub nFileIndexLow: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub struct FILE_DISPOSITION_INFO {
+    pub DeleteFile: u8,
+}
+
 #[link(name = "user32")]
 unsafe extern "system" {
     pub fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> ATOM;
@@ -798,6 +901,7 @@ unsafe extern "system" {
         wMsgFilterMax: UINT,
     ) -> BOOL;
     pub fn IsDialogMessageW(hDlg: HWND, lpMsg: *const MSG) -> BOOL;
+    pub fn GetNextDlgTabItem(hDlg: HWND, hCtl: HWND, bPrevious: BOOL) -> HWND;
     pub fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     pub fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     pub fn PostQuitMessage(nExitCode: INT);
@@ -808,6 +912,8 @@ unsafe extern "system" {
     pub fn GetWindowTextW(hWnd: HWND, lpString: *mut u16, nMaxCount: INT) -> INT;
     pub fn EnableWindow(hWnd: HWND, bEnable: BOOL) -> BOOL;
     pub fn IsWindowEnabled(hWnd: HWND) -> BOOL;
+    pub fn IsWindowVisible(hWnd: HWND) -> BOOL;
+    pub fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
     pub fn SetFocus(hWnd: HWND) -> HWND;
     pub fn GetFocus() -> HWND;
     pub fn GetWindowLongPtrW(hWnd: HWND, nIndex: INT) -> isize;
@@ -889,6 +995,28 @@ unsafe extern "system" {
     pub fn DestroyIcon(hIcon: HICON) -> BOOL;
     pub fn PtInRect(lprc: *const RECT, pt: POINT) -> BOOL;
     pub fn GetClassNameW(hWnd: HWND, lpClassName: *mut u16, nMaxCount: INT) -> INT;
+    pub fn MonitorFromWindow(hwnd: HWND, dwFlags: DWORD) -> HMONITOR;
+    pub fn GetMonitorInfoW(hMonitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MONITORINFO {
+    pub cbSize: DWORD,
+    pub rcMonitor: RECT,
+    pub rcWork: RECT,
+    pub dwFlags: DWORD,
+}
+
+impl Default for MONITORINFO {
+    fn default() -> Self {
+        Self {
+            cbSize: std::mem::size_of::<Self>() as DWORD,
+            rcMonitor: RECT::default(),
+            rcWork: RECT::default(),
+            dwFlags: 0,
+        }
+    }
 }
 
 #[link(name = "gdi32")]
@@ -998,6 +1126,23 @@ unsafe extern "system" {
         TokenInformationLength: DWORD,
         ReturnLength: *mut DWORD,
     ) -> BOOL;
+    pub fn ConvertSidToStringSidW(Sid: *const c_void, StringSid: *mut *mut u16) -> BOOL;
+    pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        StringSecurityDescriptor: *const u16,
+        StringSDRevision: DWORD,
+        SecurityDescriptor: *mut *mut c_void,
+        SecurityDescriptorSize: *mut DWORD,
+    ) -> BOOL;
+}
+
+#[link(name = "bcrypt")]
+unsafe extern "system" {
+    pub fn BCryptGenRandom(
+        hAlgorithm: *mut c_void,
+        pbBuffer: *mut BYTE,
+        cbBuffer: DWORD,
+        dwFlags: DWORD,
+    ) -> LONG;
 }
 
 #[link(name = "mpr")]
@@ -1014,9 +1159,11 @@ unsafe extern "system" {
     pub fn GetModuleHandleW(lpModuleName: *const u16) -> HINSTANCE;
     pub fn GetModuleFileNameW(hModule: HINSTANCE, lpFilename: *mut u16, nSize: DWORD) -> DWORD;
     pub fn GetSystemDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
+    pub fn GetWindowsDirectoryW(lpBuffer: *mut u16, uSize: UINT) -> UINT;
     pub fn GetCurrentProcess() -> HANDLE;
     pub fn GetLastError() -> DWORD;
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
+    pub fn LocalFree(hMem: *mut c_void) -> *mut c_void;
     pub fn CreateMutexW(
         lpMutexAttributes: *mut SECURITY_ATTRIBUTES,
         bInitialOwner: BOOL,
@@ -1050,6 +1197,23 @@ unsafe extern "system" {
     pub fn TerminateProcess(hProcess: HANDLE, uExitCode: UINT) -> BOOL;
     pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
     pub fn GetExitCodeProcess(hProcess: HANDLE, lpExitCode: *mut DWORD) -> BOOL;
+    pub fn CancelSynchronousIo(hThread: HANDLE) -> BOOL;
+    pub fn InitializeProcThreadAttributeList(
+        lpAttributeList: *mut c_void,
+        dwAttributeCount: DWORD,
+        dwFlags: DWORD,
+        lpSize: *mut usize,
+    ) -> BOOL;
+    pub fn UpdateProcThreadAttribute(
+        lpAttributeList: *mut c_void,
+        dwFlags: DWORD,
+        Attribute: usize,
+        lpValue: *const c_void,
+        cbSize: usize,
+        lpPreviousValue: *mut c_void,
+        lpReturnSize: *mut usize,
+    ) -> BOOL;
+    pub fn DeleteProcThreadAttributeList(lpAttributeList: *mut c_void);
     pub fn CreatePipe(
         hReadPipe: *mut HANDLE,
         hWritePipe: *mut HANDLE,
@@ -1079,6 +1243,20 @@ unsafe extern "system" {
         cchFilePath: DWORD,
         dwFlags: DWORD,
     ) -> DWORD;
+    pub fn GetFileInformationByHandle(
+        hFile: HANDLE,
+        lpFileInformation: *mut BY_HANDLE_FILE_INFORMATION,
+    ) -> BOOL;
+    pub fn SetFileInformationByHandle(
+        hFile: HANDLE,
+        FileInformationClass: INT,
+        lpFileInformation: *const c_void,
+        dwBufferSize: DWORD,
+    ) -> BOOL;
+    pub fn CreateDirectoryW(
+        lpPathName: *const u16,
+        lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
+    ) -> BOOL;
     pub fn GetFileAttributesW(lpFileName: *const u16) -> DWORD;
     pub fn MoveFileExW(
         lpExistingFileName: *const u16,
@@ -1138,6 +1316,19 @@ impl Drop for HandleGuard {
         if self.0 != 0 && self.0 != INVALID_HANDLE_VALUE {
             unsafe {
                 CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Win32 `LocalAlloc` 領域用 RAII ガード。
+pub struct LocalFreeGuard(pub *mut c_void);
+
+impl Drop for LocalFreeGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                LocalFree(self.0);
             }
         }
     }
@@ -1207,12 +1398,21 @@ impl Drop for IconPairGuard {
 /// クリップボード開閉用 RAII ガード。
 pub struct ClipboardGuard(bool);
 
+pub(crate) fn retry_open_clipboard_with(mut try_open: impl FnMut() -> bool) -> Result<(), String> {
+    for attempt in 0..4 {
+        if try_open() {
+            return Ok(());
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    Err("クリップボードを開けませんでした。".to_string())
+}
+
 impl ClipboardGuard {
     pub fn open(hwnd: HWND) -> Result<Self, String> {
-        let ok = unsafe { OpenClipboard(hwnd) };
-        if ok == 0 {
-            return Err("クリップボードを開けませんでした。".to_string());
-        }
+        retry_open_clipboard_with(|| unsafe { OpenClipboard(hwnd) != 0 })?;
         Ok(Self(true))
     }
 }
@@ -1450,5 +1650,24 @@ mod tests {
             assert_eq!(raw, expected);
             assert_eq!(raw >> 16, 0);
         }
+    }
+
+    #[test]
+    fn phase4_retry_open_clipboard_with_retries_and_handles_failure() {
+        let mut attempts = 0usize;
+        let ok = retry_open_clipboard_with(|| {
+            attempts += 1;
+            attempts >= 3
+        });
+        assert!(ok.is_ok());
+        assert_eq!(attempts, 3);
+
+        let mut fail_attempts = 0usize;
+        let err = retry_open_clipboard_with(|| {
+            fail_attempts += 1;
+            false
+        });
+        assert!(err.is_err());
+        assert_eq!(fail_attempts, 4);
     }
 }

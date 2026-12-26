@@ -2,17 +2,21 @@ use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::null_mut;
+use std::sync::mpsc::{self, Receiver};
 
 use crate::app::{AppState, RunPhase};
 use crate::domain::command::{
-    build_bat_script, has_exclusion_token, parse_xd_items, parse_xf_items, toggle_exclusion_token,
+    append_exclusion_token, build_bat_script, has_exclusion_token, toggle_exclusion_token,
 };
 use crate::domain::profile::{BackupPrivilegeMode, BackupProfile, CopyMode};
-use crate::domain::validator::FocusField;
-use crate::infra::storage::{export_bat_file, save_config, write_handoff_config};
+use crate::domain::queue::ExecutionPlan;
+use crate::domain::validator::{FocusField, validate_execution_plan};
+use crate::infra::storage::{
+    export_bat_file, reject_if_elevated_reparse, save_config, write_handoff_config,
+};
 use crate::infra::system::{
-    describe_paths_status, detect_mapped_drives, execute_system_shutdown,
-    open_folder_or_parent_in_explorer, restart_as_admin,
+    Win32PathInspector, describe_paths_status, detect_mapped_drives, execute_system_shutdown,
+    is_unc_path, open_folder_or_parent_in_explorer, restart_as_admin,
 };
 use crate::infra::win32_ffi::*;
 
@@ -22,19 +26,24 @@ use super::dialogs::{
     show_shutdown_countdown_dialog, show_warning_box,
 };
 use super::menu::*;
-use super::theme::{
-    COLOR_CODE_BG, COLOR_TAB_BG, COLOR_TEXT_DANGER, COLOR_TEXT_INFO, COLOR_TEXT_OK, ThemeFonts,
-};
+use super::theme::ThemeFonts;
 
 pub const WM_APP_RUNNER_EVENT: UINT = WM_APP + 1;
 pub const WM_APP_SWITCH_TAB: UINT = WM_APP + 2;
 pub const WM_APP_CYCLE_TAB: UINT = WM_APP + 3;
+pub const WM_APP_PATH_STATUS: UINT = WM_APP + 4;
 const TIMER_ID_STATUS: usize = 1;
+const TIMER_ID_CLOSE_WAIT: usize = 2;
+const TIMER_ID_PATH_CHECK: usize = 3;
 const MAX_GUI_LOG_LINES: i32 = 2000;
+const MAX_GUI_LOG_CHARS: u32 = 1_048_576;
+const MAX_DROPPED_FILES: u32 = 64;
 
 thread_local! {
     pub static APP_STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
     static UI_HANDLES: RefCell<Option<UiHandles>> = const { RefCell::new(None) };
+    static IN_PANIC_DIALOG: Cell<bool> = const { Cell::new(false) };
+    static PANIC_DIALOG_SHOWN: Cell<bool> = const { Cell::new(false) };
 }
 
 fn with_ui<R>(f: impl FnOnce(&UiHandles) -> R) -> Option<R> {
@@ -163,6 +172,9 @@ struct UiHandles {
     mode_is_destructive: Cell<bool>,
     path_info_is_warn: Cell<bool>,
     path_info_is_ok: Cell<bool>,
+    path_check_gen: Cell<u64>,
+    pending_paths: RefCell<(String, String)>,
+    path_check_rx: RefCell<Option<Receiver<(u64, String, bool)>>>,
 
     // 上部
     lbl_preset: HWND,
@@ -736,7 +748,6 @@ fn layout_controls(hwnd: HWND, h: &UiHandles) {
     };
     unsafe {
         SendMessageW(h.tab_main, TCM_ADJUSTRECT, 0, (&raw mut tab_rc) as LPARAM);
-        SetWindowPos(h.tab_main, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOMOVE);
     }
     let tx = tab_rc.left + s(6);
     let ty = tab_rc.top + s(4);
@@ -1137,13 +1148,96 @@ fn sync_exclusion_chip_labels(h: &UiHandles, xd: &str, xf: &str) {
     }
 }
 
-fn refresh_path_info_label(h: &UiHandles, source: &str, destination: &str) {
-    let (msg, is_warn) = describe_paths_status(source, destination);
-    let is_ok = !is_warn && !source.trim().is_empty();
+fn schedule_path_info_refresh(
+    hwnd: HWND,
+    h: &UiHandles,
+    source: &str,
+    destination: &str,
+    debounce: bool,
+) {
+    let generation = h.path_check_gen.get().wrapping_add(1);
+    h.path_check_gen.set(generation);
+
+    if source.trim().is_empty() && destination.trim().is_empty() {
+        unsafe {
+            KillTimer(hwnd, TIMER_ID_PATH_CHECK);
+        }
+        if let Ok(mut rx_slot) = h.path_check_rx.try_borrow_mut() {
+            *rx_slot = None;
+        }
+        let (msg, is_warn) = describe_paths_status("", "");
+        h.path_info_is_warn.set(is_warn);
+        h.path_info_is_ok.set(false);
+        if get_window_text(h.lbl_path_info) != msg {
+            set_window_text(h.lbl_path_info, &msg);
+        }
+        return;
+    }
+
+    if let Ok(mut pending) = h.pending_paths.try_borrow_mut() {
+        *pending = (source.to_string(), destination.to_string());
+    }
+    if debounce {
+        unsafe {
+            SetTimer(hwnd, TIMER_ID_PATH_CHECK, 250, 0);
+        }
+    } else {
+        unsafe {
+            KillTimer(hwnd, TIMER_ID_PATH_CHECK);
+        }
+        spawn_path_check_worker(hwnd, h);
+    }
+}
+
+fn spawn_path_check_worker(hwnd: HWND, h: &UiHandles) {
+    let generation = h.path_check_gen.get();
+    let Ok((src, dst)) = h.pending_paths.try_borrow().map(|p| p.clone()) else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    if let Ok(mut rx_slot) = h.path_check_rx.try_borrow_mut() {
+        *rx_slot = Some(rx);
+    } else {
+        return;
+    }
+    std::thread::spawn(move || {
+        let (msg, is_warn) = describe_paths_status(&src, &dst);
+        let _ = tx.send((generation, msg, is_warn));
+        if hwnd != 0 {
+            unsafe {
+                PostMessageW(hwnd, WM_APP_PATH_STATUS, 0, 0);
+            }
+        }
+    });
+}
+
+fn apply_path_status_result(h: &UiHandles) {
+    let mut latest: Option<(u64, String, bool)> = None;
+    if let Ok(rx_guard) = h.path_check_rx.try_borrow()
+        && let Some(rx) = rx_guard.as_ref()
+    {
+        while let Ok(item) = rx.try_recv() {
+            latest = Some(item);
+        }
+    }
+    let Some((generation, msg, is_warn)) = latest else {
+        return;
+    };
+    if generation != h.path_check_gen.get() {
+        return;
+    }
+    let src_non_empty = h
+        .pending_paths
+        .try_borrow()
+        .is_ok_and(|p| !p.0.trim().is_empty());
+    let is_ok = !is_warn && src_non_empty;
     h.path_info_is_warn.set(is_warn);
     h.path_info_is_ok.set(is_ok);
     if get_window_text(h.lbl_path_info) != msg {
         set_window_text(h.lbl_path_info, &msg);
+    }
+    unsafe {
+        InvalidateRect(h.lbl_path_info, null_mut(), TRUE);
     }
 }
 
@@ -1201,7 +1295,7 @@ fn set_progress_finished(h: &UiHandles, failed: bool, cancelled: bool) {
     }
 }
 
-fn sync_form_to_ui(h: &UiHandles, state: &mut AppState) {
+fn sync_form_to_ui(hwnd: HWND, h: &UiHandles, state: &mut AppState) {
     state.is_syncing_ui = true;
     let p = &state.config.last_form;
     set_window_text(h.edit_job_name, &p.name);
@@ -1243,9 +1337,37 @@ fn sync_form_to_ui(h: &UiHandles, state: &mut AppState) {
     set_window_text(h.edit_preview, &state.current_preview_command());
     set_window_text(h.lbl_status, &state.status_text);
     sync_exclusion_chip_labels(h, &p.exclude_dirs, &p.exclude_files);
-    refresh_path_info_label(h, &p.source, &p.destination);
+    schedule_path_info_refresh(hwnd, h, &p.source, &p.destination, false);
     sync_preset_dirty_and_queue_edit_labels(h, state);
     state.is_syncing_ui = false;
+}
+
+pub fn normalize_numeric_value(raw: &str, default: u32, min: u32, max: u32) -> u32 {
+    raw.trim().parse::<u32>().unwrap_or(default).clamp(min, max)
+}
+
+fn sync_normalized_numeric_fields(hwnd: HWND) {
+    with_ui(|h| {
+        let mut changed = false;
+        let specs = [
+            (h.edit_mt, 8u32, 1u32, 128u32),
+            (h.edit_retry, 3u32, 0u32, 1_000_000u32),
+            (h.edit_wait, 5u32, 0u32, 3600u32),
+        ];
+        for (edit, def, min, max) in specs {
+            let cur = get_window_text(edit);
+            let norm = normalize_numeric_value(&cur, def, min, max).to_string();
+            if cur.trim() != norm {
+                with_state_mut(|s| s.is_syncing_ui = true);
+                set_window_text(edit, &norm);
+                with_state_mut(|s| s.is_syncing_ui = false);
+                changed = true;
+            }
+        }
+        if changed {
+            capture_form_and_refresh_preview(hwnd, false);
+        }
+    });
 }
 
 fn read_form_into_profile(h: &UiHandles, current: &BackupProfile) -> BackupProfile {
@@ -1275,21 +1397,9 @@ fn read_form_into_profile(h: &UiHandles, current: &BackupProfile) -> BackupProfi
     p.exclude_system = is_checked(h.chk_xa_s);
 
     p.multithread_enabled = is_checked(h.chk_mt);
-    p.multithread_count = get_window_text(h.edit_mt)
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(8)
-        .clamp(1, 128);
-    p.retry_count = get_window_text(h.edit_retry)
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(3)
-        .min(1_000_000);
-    p.wait_seconds = get_window_text(h.edit_wait)
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(5)
-        .min(3600);
+    p.multithread_count = normalize_numeric_value(&get_window_text(h.edit_mt), 8, 1, 128);
+    p.retry_count = normalize_numeric_value(&get_window_text(h.edit_retry), 3, 0, 1_000_000);
+    p.wait_seconds = normalize_numeric_value(&get_window_text(h.edit_wait), 5, 0, 3600);
 
     p.auto_save_log = is_checked(h.chk_autolog);
     p.no_progress = is_checked(h.chk_np);
@@ -1446,6 +1556,7 @@ fn append_log_lines(log_edit: HWND, lines: &[String]) {
         text.push_str("\r\n");
     }
     let wide = to_wide(&text);
+    let add_chars = (wide.len().saturating_sub(1)) as u32;
     unsafe {
         let mut sel_start: DWORD = 0;
         let mut sel_end: DWORD = 0;
@@ -1455,19 +1566,45 @@ fn append_log_lines(log_edit: HWND, lines: &[String]) {
             (&raw mut sel_start) as WPARAM,
             (&raw mut sel_end) as LPARAM,
         );
-        let prev_len = GetWindowTextLengthW(log_edit).max(0) as u32;
+        let mut prev_len = GetWindowTextLengthW(log_edit).max(0) as u32;
         let at_end = sel_start == sel_end && sel_end >= prev_len;
+        let mut trimmed_chars: u32 = 0;
+
+        // 追記前に文字数上限を超えないよう先頭行をトリミングする
+        if prev_len.saturating_add(add_chars) >= MAX_GUI_LOG_CHARS {
+            let need_free = prev_len
+                .saturating_add(add_chars)
+                .saturating_sub(MAX_GUI_LOG_CHARS / 2);
+            let total_lines = SendMessageW(log_edit, EM_GETLINECOUNT, 0, 0) as i32;
+            let mut cut_char_idx: i32 = 0;
+            for line_idx in 1..total_lines {
+                let idx = SendMessageW(log_edit, EM_LINEINDEX, line_idx as WPARAM, 0) as i32;
+                if idx > 0 {
+                    cut_char_idx = idx;
+                    if (idx as u32) >= need_free {
+                        break;
+                    }
+                }
+            }
+            if cut_char_idx <= 0 {
+                cut_char_idx = prev_len as i32;
+            }
+            let empty_w = to_wide("");
+            SendMessageW(log_edit, EM_SETSEL, 0, cut_char_idx as LPARAM);
+            SendMessageW(log_edit, EM_REPLACESEL, 0, empty_w.as_ptr() as LPARAM);
+            trimmed_chars = trimmed_chars.saturating_add(cut_char_idx as u32);
+            prev_len = GetWindowTextLengthW(log_edit).max(0) as u32;
+        }
 
         SendMessageW(log_edit, EM_SETSEL, prev_len as WPARAM, prev_len as LPARAM);
         SendMessageW(log_edit, EM_REPLACESEL, 0, wide.as_ptr() as LPARAM);
 
-        let mut trimmed_chars: u32 = 0;
         let total_lines = SendMessageW(log_edit, EM_GETLINECOUNT, 0, 0) as i32;
         if total_lines > MAX_GUI_LOG_LINES {
             let trim_line = total_lines - MAX_GUI_LOG_LINES;
             let char_idx = SendMessageW(log_edit, EM_LINEINDEX, trim_line as WPARAM, 0);
             if char_idx > 0 {
-                trimmed_chars = char_idx as u32;
+                trimmed_chars = trimmed_chars.saturating_add(char_idx as u32);
                 let empty_w = to_wide("");
                 SendMessageW(log_edit, EM_SETSEL, 0, char_idx as LPARAM);
                 SendMessageW(log_edit, EM_REPLACESEL, 0, empty_w.as_ptr() as LPARAM);
@@ -1499,35 +1636,37 @@ fn switch_to_tab(h: &mut UiHandles, tab_idx: usize) {
     set_tab_visibility(h, tab_idx);
 }
 
+pub(crate) fn select_first_enabled_target<T: Copy>(candidates: &[(T, bool)]) -> Option<T> {
+    candidates.iter().find(|(_, ok)| *ok).map(|(t, _)| *t)
+}
+
 fn switch_to_tab_with_focus(h: &mut UiHandles, tab_idx: usize) {
     let clamped = tab_idx.min(2);
     switch_to_tab(h, clamped);
-    let target = match clamped {
-        0 => h.edit_src,
-        1 => h.lv_queue,
-        _ => h.edit_log,
-    };
-    unsafe {
-        SetFocus(target);
+    let candidates: Vec<(HWND, bool)> = match clamped {
+        0 => vec![h.edit_src, h.btn_stop, h.edit_log],
+        1 => vec![h.lv_queue, h.btn_stop, h.edit_log],
+        _ => vec![h.edit_log, h.btn_stop],
+    }
+    .into_iter()
+    .map(|c| {
+        let usable = c != 0 && unsafe { IsWindowEnabled(c) != 0 && IsWindowVisible(c) != 0 };
+        (c, usable)
+    })
+    .collect();
+    if let Some(target) = select_first_enabled_target(&candidates) {
+        unsafe {
+            SetFocus(target);
+        }
     }
 }
 
 fn append_semicolon_token(edit: HWND, token: &str, is_xd: bool) {
     let cur = get_window_text(edit);
-    let existing = if is_xd {
-        parse_xd_items(&cur)
-    } else {
-        parse_xf_items(&cur)
-    };
-    if existing.iter().any(|x| x.eq_ignore_ascii_case(token)) {
-        return;
+    let new_val = append_exclusion_token(&cur, token, is_xd);
+    if new_val != cur {
+        set_window_text(edit, &new_val);
     }
-    let new_val = if cur.trim().is_empty() {
-        token.to_string()
-    } else {
-        format!("{};{}", cur.trim_end_matches([';', ' ']), token)
-    };
-    set_window_text(edit, &new_val);
 }
 
 fn toggle_exclusion_token_in_edit(edit: HWND, token: &str, is_xd: bool) {
@@ -1701,12 +1840,29 @@ pub unsafe extern "system" fn main_wnd_proc(
     }));
     match res {
         Ok(val) => val,
-        Err(_) => {
-            show_error_box(
-                hwnd,
-                "内部エラー",
-                "予期しないパニックが発生しましたが継続保護しました。",
-            );
+        Err(payload) => {
+            let detail = if let Some(s) = payload.downcast_ref::<&str>() {
+                *s
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.as_str()
+            } else {
+                "詳細不明"
+            };
+            let skip_dialog = matches!(
+                msg,
+                WM_PAINT | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN | WM_CTLCOLOREDIT
+            ) || IN_PANIC_DIALOG.get()
+                || PANIC_DIALOG_SHOWN.get();
+            if !skip_dialog {
+                IN_PANIC_DIALOG.set(true);
+                PANIC_DIALOG_SHOWN.set(true);
+                show_error_box(
+                    hwnd,
+                    "内部エラー",
+                    &format!("予期しないパニックが発生しましたが継続保護しました:\n{detail}"),
+                );
+                IN_PANIC_DIALOG.set(false);
+            }
             0
         }
     }
@@ -1810,19 +1966,6 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
             );
             init_queue_listview(lv_queue, dpi);
 
-            let edit_log = create_ctrl(
-                "EDIT",
-                "",
-                ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_HSCROLL | WS_TABSTOP,
-                WS_EX_CLIENTEDGE,
-                IDC_EDIT_LOG,
-                hwnd,
-                h_inst,
-            );
-            unsafe {
-                SendMessageW(edit_log, EM_SETLIMITTEXT, 1_048_576, 0);
-            }
-
             let prog_bar = create_ctrl("msctls_progress32", "", PBS_SMOOTH, 0, 0, hwnd, h_inst);
             unsafe {
                 SendMessageW(prog_bar, PBM_SETRANGE32, 0, 100);
@@ -1837,6 +1980,9 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
                 mode_is_destructive: Cell::new(false),
                 path_info_is_warn: Cell::new(false),
                 path_info_is_ok: Cell::new(false),
+                path_check_gen: Cell::new(0),
+                pending_paths: RefCell::new((String::new(), String::new())),
+                path_check_rx: RefCell::new(None),
                 lbl_preset: create_ctrl("STATIC", "プリセット(&P):", SS_LEFT, 0, 0, hwnd, h_inst),
                 combo_preset: create_ctrl(
                     "COMBOBOX",
@@ -2370,7 +2516,20 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
                     h_inst,
                 ),
 
-                edit_log,
+                edit_log: create_ctrl(
+                    "EDIT",
+                    "",
+                    ES_MULTILINE
+                        | ES_READONLY
+                        | ES_AUTOVSCROLL
+                        | WS_VSCROLL
+                        | WS_HSCROLL
+                        | WS_TABSTOP,
+                    WS_EX_CLIENTEDGE,
+                    IDC_EDIT_LOG,
+                    hwnd,
+                    h_inst,
+                ),
                 btn_log_copy: create_ctrl(
                     "BUTTON",
                     "ログをコピー(&Y)",
@@ -2493,16 +2652,35 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
                 prog_bar,
             };
 
+            unsafe {
+                SendMessageW(
+                    handles.edit_log,
+                    EM_SETLIMITTEXT,
+                    MAX_GUI_LOG_CHARS as WPARAM,
+                    0,
+                );
+            }
             apply_fonts(&handles);
             setup_cue_banners_and_tooltips(hwnd, &handles);
             set_tab_visibility(&handles, 0);
             layout_controls(hwnd, &handles);
+            unsafe {
+                SetWindowPos(
+                    handles.tab_main,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+                );
+            }
 
             with_state_mut(|state| {
                 state.is_syncing_ui = true;
                 sync_presets_combo(hwnd, &handles, state);
                 sync_queue_listview(&handles, state, None);
-                sync_form_to_ui(&handles, state);
+                sync_form_to_ui(hwnd, &handles, state);
                 sync_enable_states(hwnd, &handles, state);
                 state.is_syncing_ui = false;
             });
@@ -2534,9 +2712,11 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
         WM_DPICHANGED => {
             let new_dpi = (wparam & 0xFFFF) as u32;
             with_ui_mut(|h| {
-                h.fonts = ThemeFonts::for_dpi(new_dpi);
+                // 新フォントを全コントロールへ適用した後に旧GDIリソースを解放する（Use-After-Delete防止）
+                let old_fonts = std::mem::replace(&mut h.fonts, ThemeFonts::for_dpi(new_dpi));
                 apply_fonts(h);
                 layout_controls(hwnd, h);
+                drop(old_fonts);
             });
             let suggested = unsafe { &*(lparam as *const RECT) };
             unsafe {
@@ -2553,37 +2733,51 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
             0
         }
 
+        WM_SYSCOLORCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+            with_ui_mut(|h| {
+                let old_fonts = std::mem::replace(&mut h.fonts, ThemeFonts::for_dpi(dpi));
+                apply_fonts(h);
+                drop(old_fonts);
+            });
+            unsafe {
+                InvalidateRect(hwnd, null_mut(), TRUE);
+            }
+            0
+        }
+
         WM_CTLCOLORSTATIC => {
             let hdc = wparam as HDC;
             let ctrl = lparam as HWND;
             let res = with_ui(|h| unsafe {
+                let pal = &h.fonts.palette;
                 if ctrl == h.edit_preview || ctrl == h.edit_log {
                     SetBkMode(hdc, OPAQUE);
-                    SetBkColor(hdc, COLOR_CODE_BG);
-                    SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+                    SetBkColor(hdc, pal.code_bg);
+                    SetTextColor(hdc, pal.code_text);
                     return h.fonts.code_bg_brush.0;
                 }
                 SetBkMode(hdc, TRANSPARENT);
                 let text_color = if ctrl == h.lbl_mode_warn {
                     if h.mode_is_destructive.get() {
-                        COLOR_TEXT_DANGER
+                        pal.text_danger
                     } else {
-                        COLOR_TEXT_INFO
+                        pal.text_info
                     }
                 } else if ctrl == h.lbl_path_info {
                     if h.path_info_is_warn.get() {
-                        COLOR_TEXT_DANGER
+                        pal.text_danger
                     } else if h.path_info_is_ok.get() {
-                        COLOR_TEXT_OK
+                        pal.text_ok
                     } else {
-                        GetSysColor(COLOR_WINDOWTEXT)
+                        pal.text_normal
                     }
                 } else {
-                    GetSysColor(COLOR_WINDOWTEXT)
+                    pal.text_normal
                 };
                 SetTextColor(hdc, text_color);
                 if h.is_tab_interior_bg(ctrl) {
-                    SetBkColor(hdc, COLOR_TAB_BG);
+                    SetBkColor(hdc, pal.tab_bg);
                     h.fonts.tab_bg_brush.0
                 } else {
                     GetSysColorBrush(COLOR_BTNFACE)
@@ -2599,7 +2793,7 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
                 if h.is_tab_interior_bg(ctrl) {
                     unsafe {
                         SetBkMode(hdc, TRANSPARENT);
-                        SetBkColor(hdc, COLOR_TAB_BG);
+                        SetBkColor(hdc, h.fonts.palette.tab_bg);
                     }
                     Some(h.fonts.tab_bg_brush.0)
                 } else {
@@ -2615,10 +2809,11 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
             let ctrl = lparam as HWND;
             let brush = with_ui(|h| {
                 if ctrl == h.edit_preview || ctrl == h.edit_log {
+                    let pal = &h.fonts.palette;
                     unsafe {
                         SetBkMode(hdc, OPAQUE);
-                        SetBkColor(hdc, COLOR_CODE_BG);
-                        SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
+                        SetBkColor(hdc, pal.code_bg);
+                        SetTextColor(hdc, pal.code_text);
                     }
                     Some(h.fonts.code_bg_brush.0)
                 } else {
@@ -2706,8 +2901,11 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
         }
 
         WM_CONTEXTMENU => {
-            handle_queue_context_menu(hwnd, wparam as HWND, lparam);
-            0
+            if handle_queue_context_menu(hwnd, wparam as HWND, lparam) {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
         }
 
         WM_TIMER => {
@@ -2715,12 +2913,48 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
                 && let Some(txt) = with_state(AppState::formatted_running_status)
             {
                 with_ui(|h| set_window_text(h.lbl_status, &txt));
+            } else if wparam == TIMER_ID_PATH_CHECK {
+                unsafe {
+                    KillTimer(hwnd, TIMER_ID_PATH_CHECK);
+                }
+                with_ui(|h| spawn_path_check_worker(hwnd, h));
+            } else if wparam == TIMER_ID_CLOSE_WAIT {
+                let ready_to_close = with_state_mut(|s| {
+                    s.close_wait_ticks = s.close_wait_ticks.saturating_add(1);
+                    if !s.is_busy() {
+                        s.take_and_join_worker();
+                        true
+                    } else if s.worker_thread.as_ref().is_some_and(|h| h.is_finished()) {
+                        s.take_and_join_worker();
+                        s.phase = RunPhase::Idle;
+                        s.exec_guard = None;
+                        true
+                    } else if s.close_wait_ticks >= 50 {
+                        s.request_cancel();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(true);
+                if ready_to_close {
+                    unsafe {
+                        KillTimer(hwnd, TIMER_ID_CLOSE_WAIT);
+                        KillTimer(hwnd, TIMER_ID_STATUS);
+                        DestroyWindow(hwnd);
+                    }
+                }
             }
             0
         }
 
         WM_APP_RUNNER_EVENT => {
             handle_runner_notify(hwnd);
+            0
+        }
+
+        WM_APP_PATH_STATUS => {
+            with_ui(apply_path_status_result);
             0
         }
 
@@ -2749,6 +2983,10 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
         WM_CLOSE => {
             let is_busy = with_state(AppState::is_busy).unwrap_or(false);
             if is_busy {
+                let already_closing = with_state(|s| s.closing_after_cancel).unwrap_or(false);
+                if already_closing {
+                    return 0;
+                }
                 let ok = confirm_yes_no(
                     hwnd,
                     "終了の確認",
@@ -2757,7 +2995,15 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
                 if !ok {
                     return 0;
                 }
-                with_state_mut(AppState::request_cancel);
+                with_state_mut(|s| {
+                    s.closing_after_cancel = true;
+                    s.close_wait_ticks = 0;
+                    s.request_cancel();
+                });
+                unsafe {
+                    SetTimer(hwnd, TIMER_ID_CLOSE_WAIT, 100, 0);
+                }
+                return 0;
             } else {
                 // 通常終了時は設定を保存（読み取り専用パス等で失敗しても終了は妨げない）
                 with_state(|s| {
@@ -2773,6 +3019,26 @@ unsafe fn main_wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPA
         WM_DESTROY => {
             unsafe {
                 KillTimer(hwnd, TIMER_ID_STATUS);
+                KillTimer(hwnd, TIMER_ID_CLOSE_WAIT);
+                KillTimer(hwnd, TIMER_ID_PATH_CHECK);
+            }
+            with_state_mut(|s| {
+                if s.worker_thread.as_ref().is_some_and(|h| h.is_finished()) {
+                    s.take_and_join_worker();
+                }
+                s.exec_guard = None;
+            });
+            UI_HANDLES.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
+            });
+            APP_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
+            });
+            unsafe {
                 PostQuitMessage(0);
             }
             0
@@ -2786,7 +3052,7 @@ fn refresh_enable_states_only(hwnd: HWND) {
     with_ui_and_state(|h, s| sync_enable_states(hwnd, h, s));
 }
 
-fn capture_form_and_refresh_preview(hwnd: HWND) {
+fn capture_form_and_refresh_preview(hwnd: HWND, refresh_paths: bool) {
     with_ui(|h| {
         with_state_mut(|state| {
             if state.is_syncing_ui {
@@ -2802,11 +3068,15 @@ fn capture_form_and_refresh_preview(hwnd: HWND) {
                 &state.config.last_form.exclude_dirs,
                 &state.config.last_form.exclude_files,
             );
-            refresh_path_info_label(
-                h,
-                &state.config.last_form.source,
-                &state.config.last_form.destination,
-            );
+            if refresh_paths {
+                schedule_path_info_refresh(
+                    hwnd,
+                    h,
+                    &state.config.last_form.source,
+                    &state.config.last_form.destination,
+                    true,
+                );
+            }
             sync_preset_dirty_and_queue_edit_labels(h, state);
             sync_enable_states(hwnd, h, state);
         });
@@ -2854,6 +3124,14 @@ fn handle_runner_notify(hwnd: HWND) {
     if let Some(report) = finished_report {
         unsafe {
             KillTimer(hwnd, TIMER_ID_STATUS);
+        }
+        let closing = with_state(|s| s.closing_after_cancel).unwrap_or(false);
+        if closing {
+            unsafe {
+                KillTimer(hwnd, TIMER_ID_CLOSE_WAIT);
+                DestroyWindow(hwnd);
+            }
+            return;
         }
         if report.summary.allow_shutdown {
             // シャットダウン前に設定ファイルを確実にフラッシュ・保存する
@@ -2919,7 +3197,7 @@ fn is_point_in_ctrl(ctrl: HWND, screen_pt: POINT) -> bool {
 
 fn handle_drop_files(hwnd: HWND, h_drop: HDROP) {
     let mut pt = POINT::default();
-    let count = unsafe { DragQueryFileW(h_drop, u32::MAX, null_mut(), 0) };
+    let count = unsafe { DragQueryFileW(h_drop, u32::MAX, null_mut(), 0) }.min(MAX_DROPPED_FILES);
     let mut dropped = Vec::with_capacity(count as usize);
     let mut buf = vec![0u16; 32768];
     for idx in 0..count {
@@ -2994,6 +3272,9 @@ fn handle_drop_files(hwnd: HWND, h_drop: HDROP) {
                 && !dirs.iter().any(|d: &String| d.eq_ignore_ascii_case(&dir))
             {
                 dirs.push(dir);
+                if dirs.len() >= 2 {
+                    break;
+                }
             }
         }
         if dirs.len() >= 2 {
@@ -3014,7 +3295,7 @@ fn handle_drop_files(hwnd: HWND, h_drop: HDROP) {
     }
 
     if changed {
-        capture_form_and_refresh_preview(hwnd);
+        capture_form_and_refresh_preview(hwnd, true);
     }
 }
 
@@ -3026,8 +3307,6 @@ fn handle_command(hwnd: HWND, wparam: WPARAM) {
     if matches!(
         id,
         IDC_EDIT_JOB_NAME
-            | IDC_EDIT_SRC
-            | IDC_EDIT_DST
             | IDC_EDIT_XD
             | IDC_EDIT_XF
             | IDC_EDIT_MT
@@ -3036,7 +3315,20 @@ fn handle_command(hwnd: HWND, wparam: WPARAM) {
             | IDC_EDIT_EXTRA_ARGS
     ) && code == EN_CHANGE
     {
-        capture_form_and_refresh_preview(hwnd);
+        capture_form_and_refresh_preview(hwnd, false);
+        return;
+    }
+
+    if matches!(id, IDC_EDIT_SRC | IDC_EDIT_DST) && code == EN_CHANGE {
+        capture_form_and_refresh_preview(hwnd, true);
+        return;
+    }
+
+    if matches!(id, IDC_EDIT_MT | IDC_EDIT_RETRY | IDC_EDIT_WAIT) && code == EN_KILLFOCUS {
+        let syncing = with_state(|s| s.is_syncing_ui).unwrap_or(false);
+        if !syncing {
+            sync_normalized_numeric_fields(hwnd);
+        }
         return;
     }
 
@@ -3060,22 +3352,27 @@ fn handle_command(hwnd: HWND, wparam: WPARAM) {
             | IDC_CHK_SHUTDOWN
     ) && code == BN_CLICKED
     {
-        capture_form_and_refresh_preview(hwnd);
+        capture_form_and_refresh_preview(hwnd, false);
         return;
     }
 
     if id == IDC_COMBO_BACKUP_PRIV && code == CBN_SELCHANGE {
-        capture_form_and_refresh_preview(hwnd);
+        capture_form_and_refresh_preview(hwnd, false);
         return;
     }
 
+    let is_busy = with_state(AppState::is_busy).unwrap_or(false);
+
     if id == IDC_COMBO_PRESET && code == CBN_SELCHANGE {
+        if is_busy {
+            return;
+        }
         with_ui(|h| {
             let sel = unsafe { SendMessageW(h.combo_preset, CB_GETCURSEL, 0, 0) };
             if sel >= 0 {
                 with_state_mut(|state| {
                     state.select_preset(sel as usize);
-                    sync_form_to_ui(h, state);
+                    sync_form_to_ui(hwnd, h, state);
                     sync_enable_states(hwnd, h, state);
                 });
             }
@@ -3083,7 +3380,10 @@ fn handle_command(hwnd: HWND, wparam: WPARAM) {
         return;
     }
 
-    let is_busy = with_state(AppState::is_busy).unwrap_or(false);
+    // コントロール由来コマンド（ID >= 2000）はクリック通知（BN_CLICKED）のみ受理する
+    if id >= 2000 && code != BN_CLICKED {
+        return;
+    }
 
     match id {
         x if x == IDM_FILE_SAVE as usize => {
@@ -3113,63 +3413,69 @@ fn handle_command(hwnd: HWND, wparam: WPARAM) {
             ..(IDM_PRESET_RUN_BASE + MAX_PRESET_MENU_ITEMS) as usize)
             .contains(&x) =>
         {
-            handle_run_preset_by_index(hwnd, x - IDM_PRESET_RUN_BASE as usize);
+            if !is_busy {
+                handle_run_preset_by_index(hwnd, x - IDM_PRESET_RUN_BASE as usize);
+            }
         }
 
-        IDC_BTN_PRESET_NEW => handle_preset_new(hwnd),
-        IDC_BTN_PRESET_SAVE => handle_preset_overwrite(hwnd),
-        IDC_BTN_PRESET_DEL => handle_preset_delete(hwnd),
+        IDC_BTN_PRESET_NEW if !is_busy => handle_preset_new(hwnd),
+        IDC_BTN_PRESET_SAVE if !is_busy => handle_preset_overwrite(hwnd),
+        IDC_BTN_PRESET_DEL if !is_busy => handle_preset_delete(hwnd),
 
-        IDC_BTN_BROWSE_SRC => browse_and_set_folder(hwnd, "コピー元フォルダを選択", |h| h.edit_src),
-        IDC_BTN_BROWSE_DST => browse_and_set_folder(hwnd, "コピー先フォルダを選択", |h| h.edit_dst),
+        IDC_BTN_BROWSE_SRC if !is_busy => {
+            browse_and_set_folder(hwnd, "コピー元フォルダを選択", |h| h.edit_src)
+        }
+        IDC_BTN_BROWSE_DST if !is_busy => {
+            browse_and_set_folder(hwnd, "コピー先フォルダを選択", |h| h.edit_dst)
+        }
         IDC_BTN_OPEN_SRC => handle_open_path_in_explorer(hwnd, |h| h.edit_src),
         IDC_BTN_OPEN_DST => handle_open_path_in_explorer(hwnd, |h| h.edit_dst),
-        IDC_BTN_SWAP => {
+        IDC_BTN_SWAP if !is_busy => {
             with_ui(|h| {
                 with_state_mut(|state| {
                     state.swap_source_and_dest();
-                    sync_form_to_ui(h, state);
+                    sync_form_to_ui(hwnd, h, state);
                     sync_enable_states(hwnd, h, state);
                 });
             });
         }
 
-        IDC_BTN_XD_BROWSE => {
+        IDC_BTN_XD_BROWSE if !is_busy => {
             let init_src = with_ui(|h| get_window_text(h.edit_src));
             if let Some(p) = pick_folder(hwnd, "除外するフォルダを選択", init_src.as_deref())
             {
                 quick_add_exclusion(hwnd, &p, true);
             }
         }
-        IDC_BTN_XD_GIT => quick_toggle_exclusion(hwnd, ".git", true),
-        IDC_BTN_XD_NODE => quick_toggle_exclusion(hwnd, "node_modules", true),
-        IDC_BTN_XD_TARGET => quick_toggle_exclusion(hwnd, "target", true),
-        IDC_BTN_XD_RECYCLE => quick_toggle_exclusion(hwnd, "$RECYCLE.BIN", true),
-        IDC_BTN_XF_TMP => quick_toggle_exclusion(hwnd, "*.tmp", false),
-        IDC_BTN_XF_BAK => quick_toggle_exclusion(hwnd, "*.bak", false),
-        IDC_BTN_XF_THUMBS => quick_toggle_exclusion(hwnd, "Thumbs.db", false),
+        IDC_BTN_XD_GIT if !is_busy => quick_toggle_exclusion(hwnd, ".git", true),
+        IDC_BTN_XD_NODE if !is_busy => quick_toggle_exclusion(hwnd, "node_modules", true),
+        IDC_BTN_XD_TARGET if !is_busy => quick_toggle_exclusion(hwnd, "target", true),
+        IDC_BTN_XD_RECYCLE if !is_busy => quick_toggle_exclusion(hwnd, "$RECYCLE.BIN", true),
+        IDC_BTN_XF_TMP if !is_busy => quick_toggle_exclusion(hwnd, "*.tmp", false),
+        IDC_BTN_XF_BAK if !is_busy => quick_toggle_exclusion(hwnd, "*.bak", false),
+        IDC_BTN_XF_THUMBS if !is_busy => quick_toggle_exclusion(hwnd, "Thumbs.db", false),
 
-        IDC_BTN_Q_NEW | IDC_BTN_FORM_Q_ADD => handle_queue_add(hwnd),
-        IDC_BTN_FORM_Q_UPDATE => handle_queue_update(hwnd),
-        IDC_BTN_Q_EDIT => handle_queue_load(hwnd),
-        IDC_BTN_Q_DUP => handle_queue_duplicate(hwnd),
-        IDC_BTN_Q_UP => handle_queue_move(hwnd, -1),
-        IDC_BTN_Q_DOWN => handle_queue_move(hwnd, 1),
-        IDC_BTN_Q_DEL => handle_queue_delete(hwnd),
-        IDC_BTN_Q_CLEAR => handle_queue_clear(hwnd),
-        IDC_BTN_Q_TOGGLE_ALL => handle_queue_toggle_all(hwnd),
+        IDC_BTN_Q_NEW | IDC_BTN_FORM_Q_ADD if !is_busy => handle_queue_add(hwnd),
+        IDC_BTN_FORM_Q_UPDATE if !is_busy => handle_queue_update(hwnd),
+        IDC_BTN_Q_EDIT if !is_busy => handle_queue_load(hwnd),
+        IDC_BTN_Q_DUP if !is_busy => handle_queue_duplicate(hwnd),
+        IDC_BTN_Q_UP if !is_busy => handle_queue_move(hwnd, -1),
+        IDC_BTN_Q_DOWN if !is_busy => handle_queue_move(hwnd, 1),
+        IDC_BTN_Q_DEL if !is_busy => handle_queue_delete(hwnd),
+        IDC_BTN_Q_CLEAR if !is_busy => handle_queue_clear(hwnd),
+        IDC_BTN_Q_TOGGLE_ALL if !is_busy => handle_queue_toggle_all(hwnd),
 
         IDC_BTN_LOG_COPY => handle_log_copy(hwnd),
-        IDC_BTN_LOG_CLEAR => {
+        IDC_BTN_LOG_CLEAR if !is_busy => {
             with_ui(|h| set_window_text(h.edit_log, ""));
             with_state_mut(AppState::clear_log_buffer);
         }
 
         IDC_BTN_COPY_CMD => handle_copy_command(hwnd),
-        IDC_BTN_RUN_SINGLE_DRY => handle_start_execution(hwnd, false, true),
-        IDC_BTN_RUN_SINGLE => handle_start_execution(hwnd, false, false),
-        IDC_BTN_RUN_Q_DRY => handle_start_execution(hwnd, true, true),
-        IDC_BTN_RUN_Q => handle_start_execution(hwnd, true, false),
+        IDC_BTN_RUN_SINGLE_DRY if !is_busy => handle_start_execution(hwnd, false, true),
+        IDC_BTN_RUN_SINGLE if !is_busy => handle_start_execution(hwnd, false, false),
+        IDC_BTN_RUN_Q_DRY if !is_busy => handle_start_execution(hwnd, true, true),
+        IDC_BTN_RUN_Q if !is_busy => handle_start_execution(hwnd, true, false),
         IDC_BTN_STOP => {
             with_state_mut(AppState::request_cancel);
         }
@@ -3181,7 +3487,7 @@ fn browse_and_set_folder(hwnd: HWND, title: &str, target: impl Fn(&UiHandles) ->
     let initial = with_ui(|h| get_window_text(target(h)));
     if let Some(p) = pick_folder(hwnd, title, initial.as_deref()) {
         with_ui(|h| set_window_text(target(h), &p));
-        capture_form_and_refresh_preview(hwnd);
+        capture_form_and_refresh_preview(hwnd, true);
     }
 }
 
@@ -3189,6 +3495,19 @@ fn handle_open_path_in_explorer(hwnd: HWND, target: impl FnOnce(&UiHandles) -> H
     let Some(path) = with_ui(|h| get_window_text(target(h))) else {
         return;
     };
+    if is_unc_path(&path)
+        && !confirm_yes_no(
+            hwnd,
+            "ネットワーク共有の参照確認",
+            &format!(
+                "UNC ネットワークパスをエクスプローラーで開きますか？\n\
+                 （到達時に SMB 認証が行われる場合があります）\n\n{}",
+                path.trim()
+            ),
+        )
+    {
+        return;
+    }
     if let Err(err) = open_folder_or_parent_in_explorer(hwnd, &path) {
         show_warning_box(hwnd, "フォルダを開く", &err);
     }
@@ -3199,7 +3518,7 @@ fn quick_add_exclusion(hwnd: HWND, token: &str, is_xd: bool) {
         let edit = if is_xd { h.edit_xd } else { h.edit_xf };
         append_semicolon_token(edit, token, is_xd);
     });
-    capture_form_and_refresh_preview(hwnd);
+    capture_form_and_refresh_preview(hwnd, false);
 }
 
 fn quick_toggle_exclusion(hwnd: HWND, token: &str, is_xd: bool) {
@@ -3207,10 +3526,11 @@ fn quick_toggle_exclusion(hwnd: HWND, token: &str, is_xd: bool) {
         let edit = if is_xd { h.edit_xd } else { h.edit_xf };
         toggle_exclusion_token_in_edit(edit, token, is_xd);
     });
-    capture_form_and_refresh_preview(hwnd);
+    capture_form_and_refresh_preview(hwnd, false);
 }
 
 fn handle_save_config(hwnd: HWND) {
+    sync_normalized_numeric_fields(hwnd);
     let res = with_state(|state| save_config(&state.paths.config_path, &state.config))
         .unwrap_or_else(|| Err("状態を取得できませんでした。".to_string()));
     match res {
@@ -3220,6 +3540,7 @@ fn handle_save_config(hwnd: HWND) {
 }
 
 fn handle_preset_new(hwnd: HWND) {
+    sync_normalized_numeric_fields(hwnd);
     let cur_name = with_state(|s| s.config.last_form.name.clone())
         .unwrap_or_else(|| "新規プリセット".to_string());
     let Some(new_name) = prompt_preset_name(hwnd, &cur_name) else {
@@ -3232,7 +3553,7 @@ fn handle_preset_new(hwnd: HWND) {
                 err_msg = Some(e);
             } else {
                 sync_presets_combo(hwnd, h, state);
-                sync_form_to_ui(h, state);
+                sync_form_to_ui(hwnd, h, state);
                 sync_enable_states(hwnd, h, state);
             }
         });
@@ -3243,6 +3564,7 @@ fn handle_preset_new(hwnd: HWND) {
 }
 
 fn handle_preset_overwrite(hwnd: HWND) {
+    sync_normalized_numeric_fields(hwnd);
     let res = with_state_mut(AppState::overwrite_current_preset)
         .unwrap_or_else(|| Err("状態を取得できませんでした。".to_string()));
     match res {
@@ -3270,7 +3592,7 @@ fn handle_preset_delete(hwnd: HWND) {
                 err_msg = Some(e);
             } else {
                 sync_presets_combo(hwnd, h, state);
-                sync_form_to_ui(h, state);
+                sync_form_to_ui(hwnd, h, state);
                 sync_enable_states(hwnd, h, state);
             }
         });
@@ -3292,7 +3614,7 @@ fn handle_run_preset_by_index(hwnd: HWND, idx: usize) {
             unsafe {
                 SendMessageW(h.combo_preset, CB_SETCURSEL, idx, 0);
             }
-            sync_form_to_ui(h, state);
+            sync_form_to_ui(hwnd, h, state);
             sync_enable_states(hwnd, h, state);
             state.is_syncing_ui = false;
             selected = true;
@@ -3304,6 +3626,7 @@ fn handle_run_preset_by_index(hwnd: HWND, idx: usize) {
 }
 
 fn handle_queue_add(hwnd: HWND) {
+    sync_normalized_numeric_fields(hwnd);
     with_ui_and_state_mut(|h, state| {
         let new_idx = state.add_current_to_queue();
         state.is_syncing_ui = true;
@@ -3319,6 +3642,7 @@ fn handle_queue_add(hwnd: HWND) {
 }
 
 fn handle_queue_update(hwnd: HWND) {
+    sync_normalized_numeric_fields(hwnd);
     let updated = with_ui_and_state_mut(|h, state| {
         let idx = state.update_editing_queue_item()?;
         state.is_syncing_ui = true;
@@ -3349,7 +3673,7 @@ fn handle_queue_load(hwnd: HWND) {
     };
     with_ui_and_state_mut(|h, state| {
         if state.load_queue_item_to_form(idx) {
-            sync_form_to_ui(h, state);
+            sync_form_to_ui(hwnd, h, state);
             sync_enable_states(hwnd, h, state);
         }
         switch_to_tab(h, 0);
@@ -3472,9 +3796,14 @@ fn handle_copy_command(hwnd: HWND) {
 }
 
 fn handle_export_bat(hwnd: HWND) {
-    let Some((use_queue, cfg)) =
-        with_state(|state| (state.has_enabled_queue_jobs(), state.config.clone()))
-    else {
+    sync_normalized_numeric_fields(hwnd);
+    let Some((use_queue, cfg, is_elevated)) = with_state(|state| {
+        (
+            state.has_enabled_queue_jobs(),
+            state.config.clone(),
+            state.is_elevated,
+        )
+    }) else {
         return;
     };
 
@@ -3484,6 +3813,35 @@ fn handle_export_bat(hwnd: HWND) {
             ".bat 出力対象の選択",
             "有効なキュー項目が存在します。\n「はい」= キュー全体を連続実行する .bat を出力\n「いいえ」= 現在の編集設定のみを出力",
         );
+
+    let plan = if export_queue {
+        ExecutionPlan::from_queue(&cfg.queue, false, cfg.continue_queue_on_error, false)
+    } else {
+        ExecutionPlan::single(cfg.last_form.clone(), false, false)
+    };
+    let validation = validate_execution_plan(&plan, &Win32PathInspector, is_elevated);
+    if !validation.is_ok() {
+        let field = validation.errors[0].0;
+        let all_msgs: Vec<&str> = validation.errors.iter().map(|(_, m)| m.as_str()).collect();
+        show_error_box(
+            hwnd,
+            ".bat 出力前の安全チェックエラー",
+            &all_msgs.join("\n\n"),
+        );
+        with_ui_mut(|h| focus_validation_field(h, field));
+        return;
+    }
+    if !validation.destructive_summaries.is_empty()
+        && !confirm_pre_execution(
+            hwnd,
+            &validation.destructive_summaries,
+            &validation.command_previews,
+            &validation.warnings,
+            false,
+        )
+    {
+        return;
+    }
 
     let pause_at_end = confirm_yes_no(
         hwnd,
@@ -3536,20 +3894,22 @@ fn handle_open_logs(hwnd: HWND) {
     let Some(dir) = with_state(|s| s.paths.logs_dir.clone()) else {
         return;
     };
-    if !dir.exists() {
-        let _ = std::fs::create_dir_all(&dir);
+    if let Err(err) = reject_if_elevated_reparse(&dir, "logs フォルダ") {
+        show_warning_box(hwnd, "ログフォルダを開く", &err);
+        return;
     }
-    let op_w = to_wide("open");
-    let dir_w = to_wide(&dir.to_string_lossy());
-    unsafe {
-        ShellExecuteW(
+    if !dir.exists()
+        && let Err(e) = std::fs::create_dir_all(&dir)
+    {
+        show_warning_box(
             hwnd,
-            op_w.as_ptr(),
-            dir_w.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            SW_SHOW,
+            "ログフォルダを開く",
+            &format!("logs フォルダを作成できませんでした: {e}"),
         );
+        return;
+    }
+    if let Err(err) = open_folder_or_parent_in_explorer(hwnd, &dir.to_string_lossy()) {
+        show_warning_box(hwnd, "ログフォルダを開く", &err);
     }
 }
 
@@ -3612,7 +3972,23 @@ fn handle_restart_as_admin(hwnd: HWND) {
 
     // 設定ファイルと引き継ぎ一時ファイルの両方へ安全保存を試みる
     let _ = save_config(&cfg_path, &cfg);
-    let handoff = write_handoff_config(&cfg).ok();
+    let handoff = match write_handoff_config(&cfg) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            let cont = confirm_yes_no(
+                hwnd,
+                "引き継ぎ一時ファイルの保存失敗",
+                &format!(
+                    "編集状態を引き継ぐ一時ファイルの保存に失敗しました:\n{e}\n\n\
+                     このまま管理者として再起動すると、未保存の編集内容やキューが引き継がれない場合があります。続行しますか？"
+                ),
+            );
+            if !cont {
+                return;
+            }
+            None
+        }
+    };
 
     match restart_as_admin(hwnd, handoff.as_deref()) {
         Ok(()) => unsafe {
@@ -3627,17 +4003,17 @@ fn handle_restart_as_admin(hwnd: HWND) {
     }
 }
 
-fn handle_queue_context_menu(hwnd: HWND, target: HWND, lparam: LPARAM) {
+fn handle_queue_context_menu(hwnd: HWND, target: HWND, lparam: LPARAM) -> bool {
     let Some(lv) = with_ui(|h| h.lv_queue) else {
-        return;
+        return false;
     };
     if target != lv {
-        return;
+        return false;
     }
 
     let (busy, q_len) = with_state(|s| (s.is_busy(), s.config.queue.len())).unwrap_or((true, 0));
     if busy {
-        return;
+        return true;
     }
 
     let raw_x = (lparam & 0xFFFF) as i16 as i32;
@@ -3692,7 +4068,7 @@ fn handle_queue_context_menu(hwnd: HWND, target: HWND, lparam: LPARAM) {
     let cmd = unsafe {
         let menu = CreatePopupMenu();
         if menu == 0 {
-            return;
+            return true;
         }
         let append_item = |id: u32, label: &str, enabled: bool| {
             let flags = MF_STRING | if enabled { MF_ENABLED } else { MF_GRAYED };
@@ -3733,6 +4109,7 @@ fn handle_queue_context_menu(hwnd: HWND, target: HWND, lparam: LPARAM) {
         IDM_Q_CLEAR => handle_queue_clear(hwnd),
         _ => {}
     }
+    true
 }
 
 fn sync_shutdown_checkbox_to_state() {
@@ -3742,6 +4119,10 @@ fn sync_shutdown_checkbox_to_state() {
 }
 
 fn handle_start_queue_item_execution(hwnd: HWND, is_dry_run: bool) {
+    if with_state(AppState::is_busy).unwrap_or(true) {
+        return;
+    }
+    sync_normalized_numeric_fields(hwnd);
     sync_shutdown_checkbox_to_state();
     let Some(idx) = with_ui(|h| selected_queue_index(h.lv_queue)).flatten() else {
         return;
@@ -3755,6 +4136,10 @@ fn handle_start_queue_item_execution(hwnd: HWND, is_dry_run: bool) {
 }
 
 fn handle_start_execution(hwnd: HWND, is_queue: bool, is_dry_run: bool) {
+    if with_state(AppState::is_busy).unwrap_or(true) {
+        return;
+    }
+    sync_normalized_numeric_fields(hwnd);
     sync_shutdown_checkbox_to_state();
     let Some((plan, validation)) = with_state(|s| s.prepare_plan(is_queue, is_dry_run)) else {
         return;
@@ -3767,6 +4152,9 @@ fn execute_validated_plan(
     plan: crate::domain::queue::ExecutionPlan,
     validation: crate::domain::validator::ValidationResult,
 ) {
+    if with_state(AppState::is_busy).unwrap_or(true) {
+        return;
+    }
     if !validation.is_ok() {
         let field = validation.errors[0].0;
         let all_msgs: Vec<&str> = validation.errors.iter().map(|(_, m)| m.as_str()).collect();
@@ -3787,9 +4175,15 @@ fn execute_validated_plan(
         return;
     }
 
+    if with_state(AppState::is_busy).unwrap_or(true) {
+        return;
+    }
     let affects_queue = plan.is_queue_mode || plan.jobs.iter().any(|j| j.queue_index.is_some());
     let init_lines = with_state_mut(|state| state.begin_execution(plan, hwnd, WM_APP_RUNNER_EVENT))
         .unwrap_or_default();
+    if init_lines.is_empty() {
+        return;
+    }
 
     with_ui_and_state_mut(|h, state| {
         set_window_text(h.edit_log, "");
@@ -3812,5 +4206,32 @@ fn execute_validated_plan(
 
     unsafe {
         SetTimer(hwnd, TIMER_ID_STATUS, 500, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn phase4_normalize_numeric_value_clamps_and_defaults() {
+        assert_eq!(normalize_numeric_value("", 8, 1, 128), 8);
+        assert_eq!(normalize_numeric_value("abc", 8, 1, 128), 8);
+        assert_eq!(normalize_numeric_value("0", 8, 1, 128), 1);
+        assert_eq!(normalize_numeric_value("999", 8, 1, 128), 128);
+        assert_eq!(normalize_numeric_value(" 16 ", 8, 1, 128), 16);
+        assert_eq!(normalize_numeric_value("5000", 5, 0, 3600), 3600);
+    }
+
+    #[test]
+    fn phase4_select_first_enabled_target_skips_disabled_controls() {
+        assert_eq!(
+            select_first_enabled_target(&[(10isize, false), (20, true), (30, true)]),
+            Some(20)
+        );
+        assert_eq!(
+            select_first_enabled_target(&[(10isize, false), (20, false)]),
+            None
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "robocopy-gui"
-version = "0.2.1"
+version = "0.2.4"
 authors = ["NRO / Antigravity"]
 edition = "2024"
 description = "Portable Win32 GUI Wrapper for Windows robocopy.exe"
@@ -22,5 +22,5 @@ serde_json = "1"
 opt-level = "z"
 lto = true
 codegen-units = 1
-panic = "abort"
+panic = "unwind"
 strip = true

@@ -13,7 +13,7 @@ use crate::infra::win32_ffi::*;
 use window::{APP_STATE, main_wnd_proc};
 
 pub const WINDOW_CLASS_NAME: &str = "RobocopyGuiMainWindowClass";
-pub const APP_VERSION: &str = "0.2.1";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> Result<(), String> {
     let is_handoff = is_restarted || handoff_path.is_some();
@@ -153,7 +153,10 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
         if gm <= 0 {
             break;
         }
-        if msg.message == WM_KEYDOWN && unsafe { GetKeyState(VK_CONTROL) } < 0 {
+        if msg.message == WM_KEYDOWN
+            && unsafe { GetKeyState(VK_CONTROL) } < 0
+            && unsafe { GetKeyState(VK_MENU) } >= 0
+        {
             let no_shift = unsafe { GetKeyState(VK_SHIFT) } >= 0;
             if msg.wParam == VK_TAB {
                 let forward = usize::from(no_shift);
@@ -196,6 +199,39 @@ pub fn run_gui(handoff_path: Option<std::path::PathBuf>, is_restarted: bool) -> 
                 }
             }
         }
+        if msg.message == WM_KEYDOWN || msg.message == WM_CHAR {
+            let target = if msg.message == WM_KEYDOWN {
+                unsafe { GetFocus() }
+            } else {
+                msg.hwnd
+            };
+            if is_multiline_readonly_edit(target) {
+                let ctrl_down = unsafe { GetKeyState(VK_CONTROL) } < 0;
+                let alt_down = unsafe { GetKeyState(VK_MENU) } < 0;
+                let shift_down = unsafe { GetKeyState(VK_SHIFT) } < 0;
+                match classify_multiline_readonly_edit_key(
+                    msg.message,
+                    msg.wParam,
+                    ctrl_down,
+                    alt_down,
+                    shift_down,
+                ) {
+                    MultilineReadOnlyEditAction::CycleFocus { backward } => {
+                        let next = unsafe {
+                            GetNextDlgTabItem(hwnd, target, if backward { TRUE } else { FALSE })
+                        };
+                        if next != 0 && next != target {
+                            unsafe {
+                                SetFocus(next);
+                            }
+                        }
+                        continue;
+                    }
+                    MultilineReadOnlyEditAction::Consume => continue,
+                    MultilineReadOnlyEditAction::None => {}
+                }
+            }
+        }
         if unsafe { IsDialogMessageW(hwnd, &raw const msg) } == 0 {
             unsafe {
                 TranslateMessage(&raw const msg);
@@ -213,5 +249,87 @@ pub fn show_fatal_error(title: &str, message: &str) {
     let m = to_wide(message);
     unsafe {
         MessageBoxW(0, m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultilineReadOnlyEditAction {
+    None,
+    CycleFocus { backward: bool },
+    Consume,
+}
+
+fn classify_multiline_readonly_edit_key(
+    message: UINT,
+    wparam: WPARAM,
+    ctrl_down: bool,
+    alt_down: bool,
+    shift_down: bool,
+) -> MultilineReadOnlyEditAction {
+    if message == WM_KEYDOWN && !ctrl_down && !alt_down {
+        if wparam == VK_TAB {
+            return MultilineReadOnlyEditAction::CycleFocus {
+                backward: shift_down,
+            };
+        }
+        if wparam == VK_ESCAPE {
+            return MultilineReadOnlyEditAction::Consume;
+        }
+    } else if message == WM_CHAR && (wparam == VK_TAB || wparam == VK_ESCAPE) {
+        return MultilineReadOnlyEditAction::Consume;
+    }
+    MultilineReadOnlyEditAction::None
+}
+
+fn is_multiline_readonly_edit(ctrl: HWND) -> bool {
+    if ctrl == 0 || !get_window_class_name(ctrl).eq_ignore_ascii_case("Edit") {
+        return false;
+    }
+    let style = unsafe { GetWindowLongPtrW(ctrl, GWL_STYLE) } as DWORD;
+    (style & (ES_MULTILINE | ES_READONLY)) == (ES_MULTILINE | ES_READONLY)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_readonly_edit_tab_moves_focus_forward_and_backward() {
+        assert_eq!(
+            classify_multiline_readonly_edit_key(WM_KEYDOWN, VK_TAB, false, false, false),
+            MultilineReadOnlyEditAction::CycleFocus { backward: false }
+        );
+        assert_eq!(
+            classify_multiline_readonly_edit_key(WM_KEYDOWN, VK_TAB, false, false, true),
+            MultilineReadOnlyEditAction::CycleFocus { backward: true }
+        );
+    }
+
+    #[test]
+    fn multiline_readonly_edit_ctrl_tab_is_not_intercepted() {
+        assert_eq!(
+            classify_multiline_readonly_edit_key(WM_KEYDOWN, VK_TAB, true, false, false),
+            MultilineReadOnlyEditAction::None
+        );
+    }
+
+    #[test]
+    fn multiline_readonly_edit_escape_and_chars_are_consumed() {
+        assert_eq!(
+            classify_multiline_readonly_edit_key(WM_KEYDOWN, VK_ESCAPE, false, false, false),
+            MultilineReadOnlyEditAction::Consume
+        );
+        assert_eq!(
+            classify_multiline_readonly_edit_key(WM_CHAR, VK_TAB, false, false, false),
+            MultilineReadOnlyEditAction::Consume
+        );
+        assert_eq!(
+            classify_multiline_readonly_edit_key(WM_CHAR, VK_ESCAPE, false, false, false),
+            MultilineReadOnlyEditAction::Consume
+        );
+        assert_eq!(
+            classify_multiline_readonly_edit_key(WM_KEYDOWN, b'A' as WPARAM, false, false, false),
+            MultilineReadOnlyEditAction::None
+        );
     }
 }
